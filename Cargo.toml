@@ -1,0 +1,41 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/cloud-sql-connector",
+    "crates/cloud-sql-tokio-postgres",
+    "crates/cloud-sql-sqlx",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.80"
+license = "MIT"
+repository = "https://github.com/aBITnav/cloud-sql-rust-connector"
+keywords = ["google-cloud", "cloud-sql", "postgres", "mysql", "mtls"]
+categories = ["database", "network-programming", "asynchronous"]
+
+[workspace.dependencies]
+async-trait = "0.1"
+chrono = { version = "0.4", default-features = false, features = ["clock", "serde", "std"] }
+cloud-sql-connector = { version = "0.1.0", path = "crates/cloud-sql-connector" }
+deadpool = "0.12"
+gcp_auth = "0.12"
+rand = "0.8"
+rcgen = { version = "0.13", features = ["x509-parser"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+rsa = { version = "0.9", features = ["pem"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pemfile = "2"
+rustls-pki-types = "1"
+rustls-webpki = { version = "0.102", default-features = false, features = ["ring", "std"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+socket2 = "0.5"
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio"] }
+thiserror = "2"
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
+tokio-postgres = "0.7"
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+tracing = "0.1"
+x509-parser = "0.16"
