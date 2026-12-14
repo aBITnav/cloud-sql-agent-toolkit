@@ -11,8 +11,9 @@ keywords.workspace = true
 categories.workspace = true
 
 [features]
-default = ["mysql"]
-mysql = ["dep:cloud-sql-sqlx", "dep:sqlx"]
+default = ["mysql", "sqlite-memory"]
+mysql = ["dep:cloud-sql-sqlx", "dep:sqlx", "sqlx/mysql"]
+sqlite-memory = ["dep:sqlx", "sqlx/sqlite"]
 
 [dependencies]
 chrono.workspace = true
@@ -22,8 +23,9 @@ cloud-sql-tokio-postgres.workspace = true
 regex.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 sqlparser.workspace = true
-sqlx = { workspace = true, optional = true, default-features = false, features = ["mysql"] }
+sqlx = { workspace = true, default-features = false, optional = true }
 thiserror.workspace = true
 tokio.workspace = true
 tokio-postgres.workspace = true

@@ -5,11 +5,14 @@
 //! overhead.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use cloud_sql_connector::{DiagOptions, Dialer};
 use cloud_sql_guard::{
-    lint_migration_sql, GuardError, GuardedQueryResult, InsightsConfig, MigrationLintOptions,
-    SafeMySqlExecutor, SafePgExecutor, SqlDialectKind,
+    classify_sql, compile_metric_query, lint_migration_sql, ApprovalQueue, GuardError,
+    GuardedQueryResult, InsightsConfig, MetricQueryRequest, MigrationLintOptions, ProposalStatus,
+    ProposeWriteInput, PutMemoryInput, SafeMySqlExecutor, SafePgExecutor, SemanticLayer,
+    SqlDialectKind, SqliteAgentMemoryStore, WriteProposal,
 };
 use serde_json::{json, Value};
 
@@ -47,6 +50,9 @@ impl GuardedBackend {
 pub struct CloudSqlToolbox {
     dialer: Dialer,
     backend: Option<Arc<GuardedBackend>>,
+    approval_queue: Option<ApprovalQueue>,
+    semantic_layer: Option<Arc<SemanticLayer>>,
+    memory_store: Option<SqliteAgentMemoryStore>,
 }
 
 impl CloudSqlToolbox {
@@ -56,6 +62,9 @@ impl CloudSqlToolbox {
         Self {
             dialer,
             backend: Some(Arc::new(GuardedBackend::Postgres(executor))),
+            approval_queue: None,
+            semantic_layer: None,
+            memory_store: None,
         }
     }
 
@@ -65,6 +74,9 @@ impl CloudSqlToolbox {
         Self {
             dialer,
             backend: Some(Arc::new(GuardedBackend::Mysql(executor))),
+            approval_queue: None,
+            semantic_layer: None,
+            memory_store: None,
         }
     }
 
@@ -74,7 +86,80 @@ impl CloudSqlToolbox {
         Self {
             dialer,
             backend: None,
+            approval_queue: None,
+            semantic_layer: None,
+            memory_store: None,
         }
+    }
+
+    /// Enable the Human-in-the-Loop (HITL) write approval queue (`propose_write`,
+    /// `list_proposals`, and HTTP `/v1/approvals/*`).
+    pub fn with_approval_queue(mut self, queue: ApprovalQueue) -> Self {
+        self.approval_queue = Some(queue);
+        self
+    }
+
+    /// Borrow the configured [`ApprovalQueue`], if HITL write approvals are enabled.
+    pub fn approval_queue(&self) -> Option<&ApprovalQueue> {
+        self.approval_queue.as_ref()
+    }
+
+    /// Attach a declarative business [`SemanticLayer`] enabling deterministic mediated NL2SQL
+    /// (`query_metric` tool and `cloudsql://semantic/catalog` MCP resource).
+    pub fn with_semantic_layer(mut self, layer: SemanticLayer) -> Self {
+        self.semantic_layer = Some(Arc::new(layer));
+        self
+    }
+
+    /// Borrow the configured [`SemanticLayer`], if any.
+    pub fn semantic_layer(&self) -> Option<&SemanticLayer> {
+        self.semantic_layer.as_deref()
+    }
+
+    /// Attach a persistent [`SqliteAgentMemoryStore`] enabling `remember_fact` and
+    /// `recall_memories` MCP tools.
+    pub fn with_memory_store(mut self, store: SqliteAgentMemoryStore) -> Self {
+        self.memory_store = Some(store);
+        self
+    }
+
+    /// Borrow the configured [`SqliteAgentMemoryStore`], if any.
+    pub fn memory_store(&self) -> Option<&SqliteAgentMemoryStore> {
+        self.memory_store.as_ref()
+    }
+
+    /// Execute a human-approved proposal once after verifying its status, TTL, and canonical
+    /// SHA-256 SQL hash (`TOCTOU` defense).
+    pub async fn execute_approved_proposal(
+        &self,
+        id: &str,
+        expected_sha256: &str,
+    ) -> std::result::Result<(WriteProposal, Option<u64>), GuardError> {
+        let Some(queue) = &self.approval_queue else {
+            return Err(GuardError::PolicyViolation {
+                rule: "APPROVALS_DISABLED".to_string(),
+                detail: "HITL write approval queue is not enabled on this server".to_string(),
+            });
+        };
+        let Some(backend) = &self.backend else {
+            return Err(GuardError::PolicyViolation {
+                rule: "NO_BACKEND_CONFIGURED".to_string(),
+                detail: "no database instance configured on toolbox".to_string(),
+            });
+        };
+        let proposal = queue.verify_executable(id, expected_sha256)?;
+        let rows_affected = match backend.as_ref() {
+            GuardedBackend::Postgres(pg) => pg.execute_approved_sql(&proposal.sql).await?,
+            GuardedBackend::Mysql(_) => {
+                return Err(GuardError::PolicyViolation {
+                    rule: "APPROVAL_EXECUTION_POSTGRES_ONLY".to_string(),
+                    detail: "approved write execution currently supports PostgreSQL instances"
+                        .to_string(),
+                });
+            }
+        };
+        let updated = queue.mark_executed(id, rows_affected)?;
+        Ok((updated, rows_affected))
     }
 
     /// Execute a guarded read-only SQL query directly (used by the Stateless HTTP Data API).
@@ -292,6 +377,144 @@ impl CloudSqlToolbox {
                     }),
                 });
             }
+
+            if self.approval_queue.is_some() {
+                tools.extend([
+                    McpToolDefinition {
+                        name: "propose_write".to_string(),
+                        description: "Stage a bounded DML/DDL change in the Human-in-the-Loop (HITL) approval queue with a canonical SHA-256 SQL digest, zero-downtime migration lock lint report, backup/PITR safety check, and optional rolled-back dry-run preview. Never mutates the database directly.".to_string(),
+                        input_schema: json!({
+                            "type": "object",
+                            "properties": {
+                                "sql": {
+                                    "type": "string",
+                                    "description": "Exact SQL write or DDL statement to propose for human approval."
+                                },
+                                "reason": {
+                                    "type": "string",
+                                    "description": "Business rationale shown to the human approver."
+                                },
+                                "idempotency_key": {
+                                    "type": "string",
+                                    "description": "Caller-generated idempotency key ensuring at-most-once execution."
+                                },
+                                "proposed_by": {
+                                    "type": "string",
+                                    "description": "Optional proposing agent identity (defaults to 'mcp-agent')."
+                                },
+                                "ttl_secs": {
+                                    "type": "integer",
+                                    "description": "Proposal expiration TTL in seconds (default: 3600, max: 86400)."
+                                }
+                            },
+                            "required": ["sql", "reason", "idempotency_key"]
+                        }),
+                    },
+                    McpToolDefinition {
+                        name: "list_proposals".to_string(),
+                        description: "List staged Human-in-the-Loop (HITL) write proposals and their approval/execution status.".to_string(),
+                        input_schema: json!({
+                            "type": "object",
+                            "properties": {
+                                "status": {
+                                    "type": "string",
+                                    "enum": ["pending_approval", "approved", "rejected", "executed", "expired"],
+                                    "description": "Optional lifecycle status filter."
+                                }
+                            }
+                        }),
+                    },
+                ]);
+            }
+
+            if self.semantic_layer.is_some() {
+                tools.push(McpToolDefinition {
+                    name: "query_metric".to_string(),
+                    description: "Deterministically compile and execute a governed business metric from the Semantic Layer (see cloudsql://semantic/catalog) with automatic required filters, safe join paths, and full AI Firewall/PII protection.".to_string(),
+                    input_schema: json!({
+                        "type": "object",
+                        "properties": {
+                            "metric": {
+                                "type": "string",
+                                "description": "Governed metric name declared in cloudsql://semantic/catalog."
+                            },
+                            "dimensions": {
+                                "type": "array",
+                                "items": { "type": "string" },
+                                "description": "Optional list of allowed dimension names to group by."
+                            },
+                            "filters": {
+                                "type": "array",
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "dimension": { "type": "string" },
+                                        "op": { "type": "string", "enum": ["eq", "neq", "gt", "gte", "lt", "lte", "in"] },
+                                        "value": {}
+                                    },
+                                    "required": ["dimension", "op", "value"]
+                                },
+                                "description": "Optional typed dimension filters."
+                            },
+                            "limit": {
+                                "type": "integer",
+                                "description": "Maximum grouped rows to return (default: 50)."
+                            }
+                        },
+                        "required": ["metric"]
+                    }),
+                });
+            }
+        }
+
+        if self.memory_store.is_some() {
+            tools.extend([
+                McpToolDefinition {
+                    name: "remember_fact".to_string(),
+                    description: "Persist a tenant-scoped long-term agent memory entry after automatic PII redaction and prompt-injection scrubbing.".to_string(),
+                    input_schema: json!({
+                        "type": "object",
+                        "properties": {
+                            "tenant_id": { "type": "string", "description": "Tenant isolation key (default: 'default')." },
+                            "agent_id": { "type": "string", "description": "Agent identifier (default: 'cloud-sql-mcp')." },
+                            "user_id": { "type": "string", "description": "User identifier (default: 'global')." },
+                            "namespace": { "type": "string", "description": "Memory namespace (e.g., 'schema_notes', 'preferences')." },
+                            "content": { "type": "string", "description": "Fact or note to remember (automatically PII-redacted and injection-scrubbed)." },
+                            "tags": {
+                                "type": "array",
+                                "items": { "type": "string" },
+                                "description": "Optional keyword tags."
+                            },
+                            "embedding": {
+                                "type": "array",
+                                "items": { "type": "number" },
+                                "description": "Optional dense float embedding vector for hybrid RRF recall."
+                            }
+                        },
+                        "required": ["content"]
+                    }),
+                },
+                McpToolDefinition {
+                    name: "recall_memories".to_string(),
+                    description: "Search tenant-scoped long-term agent memories using hybrid Reciprocal Rank Fusion (keyword overlap + optional vector cosine similarity).".to_string(),
+                    input_schema: json!({
+                        "type": "object",
+                        "properties": {
+                            "tenant_id": { "type": "string", "description": "Tenant isolation key (default: 'default')." },
+                            "agent_id": { "type": "string", "description": "Agent identifier (default: 'cloud-sql-mcp')." },
+                            "user_id": { "type": "string", "description": "Optional user filter." },
+                            "query": { "type": "string", "description": "Search query text." },
+                            "query_embedding": {
+                                "type": "array",
+                                "items": { "type": "number" },
+                                "description": "Optional dense float query vector for hybrid RRF fusion."
+                            },
+                            "limit": { "type": "integer", "description": "Maximum memories to return (default: 5)." }
+                        },
+                        "required": ["query"]
+                    }),
+                },
+            ]);
         }
 
         tools
@@ -310,6 +533,11 @@ impl CloudSqlToolbox {
             "diagnose_performance" => self.handle_diagnose_performance(args).await,
             "vector_search" => self.handle_vector_search(args).await,
             "dry_run_migration" => self.handle_dry_run(args).await,
+            "propose_write" => self.handle_propose_write(args).await,
+            "list_proposals" => self.handle_list_proposals(args),
+            "query_metric" => self.handle_query_metric(args).await,
+            "remember_fact" => self.handle_remember_fact(args).await,
+            "recall_memories" => self.handle_recall_memories(args).await,
             other => McpCallResult::json_err(&json!({
                 "error": format!("unknown tool '{other}'"),
                 "available_tools": self.tool_definitions().into_iter().map(|t| t.name).collect::<Vec<_>>()
@@ -634,6 +862,14 @@ impl CloudSqlToolbox {
                 mime_type: "application/json".to_string(),
             });
         }
+        if self.semantic_layer.is_some() {
+            resources.push(McpResource {
+                uri: "cloudsql://semantic/catalog".to_string(),
+                name: "Governed Business Semantic Layer Catalog".to_string(),
+                description: "Declarative entities, join paths, dimensions, and governed business metrics accepted by the query_metric tool.".to_string(),
+                mime_type: "application/json".to_string(),
+            });
+        }
         resources
     }
 
@@ -656,6 +892,17 @@ impl CloudSqlToolbox {
         &self,
         uri: &str,
     ) -> std::result::Result<McpResourceContent, String> {
+        if uri == "cloudsql://semantic/catalog" {
+            let Some(layer) = &self.semantic_layer else {
+                return Err("semantic layer is not configured on this server".to_string());
+            };
+            return Ok(McpResourceContent {
+                uri: uri.to_string(),
+                mime_type: "application/json".to_string(),
+                text: serde_json::to_string_pretty(layer.as_ref()).unwrap_or_default(),
+            });
+        }
+
         let Some(backend) = &self.backend else {
             return Err("no database instance configured on toolbox".to_string());
         };
@@ -881,6 +1128,267 @@ impl CloudSqlToolbox {
                     McpCallResult::json_err(&res)
                 }
             }
+            Err(err) => guard_err_to_mcp(err),
+        }
+    }
+
+    async fn handle_propose_write(&self, args: &Value) -> McpCallResult {
+        let Some(queue) = &self.approval_queue else {
+            return McpCallResult::json_err(&json!({
+                "error_code": "APPROVALS_DISABLED",
+                "message": "HITL write approval queue is not enabled; start server with --enable-approvals"
+            }));
+        };
+        let Some(backend) = &self.backend else {
+            return McpCallResult::json_err(&json!({ "error": "no database instance configured" }));
+        };
+        let Some(sql) = args.get("sql").and_then(Value::as_str) else {
+            return McpCallResult::json_err(&json!({ "error": "missing required argument 'sql'" }));
+        };
+        let Some(reason) = args.get("reason").and_then(Value::as_str) else {
+            return McpCallResult::json_err(
+                &json!({ "error": "missing required argument 'reason'" }),
+            );
+        };
+        let Some(idempotency_key) = args.get("idempotency_key").and_then(Value::as_str) else {
+            return McpCallResult::json_err(
+                &json!({ "error": "missing required argument 'idempotency_key'" }),
+            );
+        };
+        let proposed_by = args
+            .get("proposed_by")
+            .and_then(Value::as_str)
+            .unwrap_or("mcp-agent")
+            .to_string();
+        let ttl_secs = args
+            .get("ttl_secs")
+            .and_then(Value::as_u64)
+            .unwrap_or(3_600)
+            .clamp(60, 86_400);
+
+        let dialect = match backend.as_ref() {
+            GuardedBackend::Postgres(_) => SqlDialectKind::Postgres,
+            GuardedBackend::Mysql(_) => SqlDialectKind::Mysql,
+        };
+        let classification = match classify_sql(sql, dialect) {
+            Ok(c) => c,
+            Err(err) => return guard_err_to_mcp(err),
+        };
+
+        let lint_report = match backend.as_ref() {
+            GuardedBackend::Postgres(pg) => pg.lint_migration_live(sql, false).await.ok(),
+            GuardedBackend::Mysql(_) => lint_migration_sql(
+                sql,
+                &MigrationLintOptions {
+                    dialect: SqlDialectKind::Mysql,
+                    ..Default::default()
+                },
+            )
+            .ok(),
+        };
+
+        let backup_report = self
+            .dialer
+            .verify_backup_safety(backend.instance(), Duration::from_secs(24 * 3_600))
+            .await
+            .ok();
+
+        let dry_run = if backend.allow_dry_run() {
+            match backend.as_ref() {
+                GuardedBackend::Postgres(pg) => pg.dry_run_sql(sql).await.ok(),
+                GuardedBackend::Mysql(my) => my.dry_run_sql(sql).await.ok(),
+            }
+        } else {
+            None
+        };
+
+        match queue.propose(ProposeWriteInput {
+            sql: sql.to_string(),
+            reason: reason.to_string(),
+            idempotency_key: idempotency_key.to_string(),
+            proposed_by,
+            ttl: Duration::from_secs(ttl_secs),
+            classification,
+            lint_report,
+            dry_run,
+            backup_report,
+        }) {
+            Ok(proposal) => McpCallResult::json_ok(&json!({
+                "proposal": proposal,
+                "next_steps": {
+                    "approve_endpoint": format!("POST /v1/approvals/{}/approve", proposal.id),
+                    "execute_endpoint": format!("POST /v1/approvals/{}/execute", proposal.id),
+                    "required_sha256": proposal.sql_sha256,
+                }
+            })),
+            Err(err) => guard_err_to_mcp(err),
+        }
+    }
+
+    fn handle_list_proposals(&self, args: &Value) -> McpCallResult {
+        let Some(queue) = &self.approval_queue else {
+            return McpCallResult::json_err(&json!({
+                "error_code": "APPROVALS_DISABLED",
+                "message": "HITL write approval queue is not enabled"
+            }));
+        };
+        let status_filter = match args.get("status").and_then(Value::as_str) {
+            None => None,
+            Some("pending_approval") => Some(ProposalStatus::PendingApproval),
+            Some("approved") => Some(ProposalStatus::Approved),
+            Some("rejected") => Some(ProposalStatus::Rejected),
+            Some("executed") => Some(ProposalStatus::Executed),
+            Some("expired") => Some(ProposalStatus::Expired),
+            Some(other) => {
+                return McpCallResult::json_err(
+                    &json!({ "error": format!("unknown proposal status filter '{other}'") }),
+                );
+            }
+        };
+        let proposals = queue.list(status_filter);
+        McpCallResult::json_ok(&json!({ "proposals": proposals }))
+    }
+
+    async fn handle_query_metric(&self, args: &Value) -> McpCallResult {
+        let Some(layer) = &self.semantic_layer else {
+            return McpCallResult::json_err(&json!({
+                "error_code": "SEMANTIC_LAYER_DISABLED",
+                "message": "semantic layer is not configured; start server with --semantic-layer <file>"
+            }));
+        };
+        let req: MetricQueryRequest = match serde_json::from_value(args.clone()) {
+            Ok(r) => r,
+            Err(err) => {
+                return McpCallResult::json_err(
+                    &json!({ "error": format!("invalid query_metric arguments: {err}") }),
+                );
+            }
+        };
+        let compiled = match compile_metric_query(layer, &req) {
+            Ok(c) => c,
+            Err(err) => return guard_err_to_mcp(err),
+        };
+        match self.execute_readonly_sql(&compiled.sql).await {
+            Ok(result) => McpCallResult::json_ok(&json!({
+                "compiled": compiled,
+                "result": result,
+            })),
+            Err(err) => guard_err_to_mcp(err),
+        }
+    }
+
+    async fn handle_remember_fact(&self, args: &Value) -> McpCallResult {
+        let Some(store) = &self.memory_store else {
+            return McpCallResult::json_err(&json!({
+                "error_code": "MEMORY_STORE_DISABLED",
+                "message": "agent memory store is not enabled; start server with --memory-db <path>"
+            }));
+        };
+        let Some(content) = args.get("content").and_then(Value::as_str) else {
+            return McpCallResult::json_err(
+                &json!({ "error": "missing required argument 'content'" }),
+            );
+        };
+        let tenant_id = args
+            .get("tenant_id")
+            .and_then(Value::as_str)
+            .unwrap_or("default")
+            .to_string();
+        let agent_id = args
+            .get("agent_id")
+            .and_then(Value::as_str)
+            .unwrap_or("cloud-sql-mcp")
+            .to_string();
+        let user_id = args
+            .get("user_id")
+            .and_then(Value::as_str)
+            .unwrap_or("global")
+            .to_string();
+        let namespace = args
+            .get("namespace")
+            .and_then(Value::as_str)
+            .unwrap_or("general")
+            .to_string();
+        let tags: Vec<String> = args
+            .get("tags")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let embedding: Option<Vec<f32>> =
+            args.get("embedding").and_then(Value::as_array).map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_f64().map(|f| f as f32))
+                    .collect()
+            });
+
+        match store
+            .put_memory(PutMemoryInput {
+                tenant_id,
+                agent_id,
+                user_id,
+                namespace,
+                content: content.to_string(),
+                tags,
+                embedding,
+            })
+            .await
+        {
+            Ok(entry) => McpCallResult::json_ok(&entry),
+            Err(err) => guard_err_to_mcp(err),
+        }
+    }
+
+    async fn handle_recall_memories(&self, args: &Value) -> McpCallResult {
+        let Some(store) = &self.memory_store else {
+            return McpCallResult::json_err(&json!({
+                "error_code": "MEMORY_STORE_DISABLED",
+                "message": "agent memory store is not enabled; start server with --memory-db <path>"
+            }));
+        };
+        let Some(query) = args.get("query").and_then(Value::as_str) else {
+            return McpCallResult::json_err(
+                &json!({ "error": "missing required argument 'query'" }),
+            );
+        };
+        let tenant_id = args
+            .get("tenant_id")
+            .and_then(Value::as_str)
+            .unwrap_or("default");
+        let agent_id = args
+            .get("agent_id")
+            .and_then(Value::as_str)
+            .unwrap_or("cloud-sql-mcp");
+        let user_id = args.get("user_id").and_then(Value::as_str);
+        let limit = args
+            .get("limit")
+            .and_then(Value::as_u64)
+            .unwrap_or(5)
+            .clamp(1, 50) as usize;
+        let query_embedding: Option<Vec<f32>> = args
+            .get("query_embedding")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_f64().map(|f| f as f32))
+                    .collect()
+            });
+
+        match store
+            .search_memories(
+                tenant_id,
+                agent_id,
+                user_id,
+                query,
+                query_embedding.as_deref(),
+                limit,
+            )
+            .await
+        {
+            Ok(hits) => McpCallResult::json_ok(&json!({ "hits": hits })),
             Err(err) => guard_err_to_mcp(err),
         }
     }

@@ -435,6 +435,9 @@ async fn handle_http_conn(
                 "status": "ok",
                 "server": "cloud-sql-mcp",
                 "data_api_enabled": server.data_api.enabled,
+                "approvals_enabled": server.toolbox.approval_queue().is_some(),
+                "semantic_layer_enabled": server.toolbox.semantic_layer().is_some(),
+                "memory_enabled": server.toolbox.memory_store().is_some(),
             }))
             .unwrap_or_default()
             .as_slice(),
@@ -464,6 +467,22 @@ async fn handle_http_conn(
             br#"{"error":"OAuth 2.1 protected resource metadata not configured"}"#,
         )
         .await;
+    }
+
+    // Human-in-the-Loop (HITL) Write Approval Queue routes (same constant-time Bearer auth)
+    if server.toolbox.approval_queue().is_some()
+        && (path == "/v1/approvals" || path.starts_with("/v1/approvals/"))
+    {
+        if !server.verify_bearer(headers.get("authorization").map(String::as_str)) {
+            server.metrics.inc_auth_failure();
+            return write_http(
+                stream,
+                401,
+                br#"{"error":"unauthorized: invalid or missing Bearer token"}"#,
+            )
+            .await;
+        }
+        return handle_approvals_route(stream, server, method, path, &body).await;
     }
 
     // Stateless Serverless HTTP Data API routes (same constant-time Bearer auth)
@@ -694,6 +713,141 @@ async fn handle_data_api_route(
         stream,
         404,
         br#"{"error":"unknown Data API route; use POST /v1/query, POST /v1/batch, GET /v1/endpoints, or POST /v1/endpoints/<name>"}"#,
+    )
+    .await
+}
+
+async fn handle_approvals_route(
+    stream: &mut tokio::net::TcpStream,
+    server: &McpServer,
+    method: &str,
+    path: &str,
+    body: &[u8],
+) -> std::io::Result<()> {
+    let Some(queue) = server.toolbox.approval_queue() else {
+        return write_http(
+            stream,
+            404,
+            br#"{"error":"HITL write approval queue is not enabled"}"#,
+        )
+        .await;
+    };
+
+    if method == "GET" && path == "/v1/approvals" {
+        let proposals = queue.list(None);
+        let bytes = serde_json::to_vec(&json!({ "proposals": proposals })).unwrap_or_default();
+        return write_http(stream, 200, &bytes).await;
+    }
+
+    if let Some(rest) = path.strip_prefix("/v1/approvals/") {
+        if method == "GET" && !rest.contains('/') {
+            return match queue.get(rest) {
+                Some(prop) => {
+                    let bytes = serde_json::to_vec(&prop).unwrap_or_default();
+                    write_http(stream, 200, &bytes).await
+                }
+                None => write_http(stream, 404, br#"{"error":"proposal not found"}"#).await,
+            };
+        }
+
+        if method == "POST" {
+            let payload: Value = if body.is_empty() {
+                json!({})
+            } else {
+                match serde_json::from_slice(body) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        let bytes = serde_json::to_vec(&json!({
+                            "error": format!("invalid JSON body: {err}")
+                        }))
+                        .unwrap_or_default();
+                        return write_http(stream, 400, &bytes).await;
+                    }
+                }
+            };
+
+            if let Some((id, action)) = rest.split_once('/') {
+                match action {
+                    "approve" => {
+                        let approver = payload
+                            .get("approver")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        let expected_sha = payload.get("sql_sha256").and_then(Value::as_str);
+                        return match queue.approve(id, approver, expected_sha) {
+                            Ok(prop) => {
+                                let bytes = serde_json::to_vec(&prop).unwrap_or_default();
+                                write_http(stream, 200, &bytes).await
+                            }
+                            Err(err) => {
+                                let (status, body) = guard_err_http(err);
+                                let bytes = serde_json::to_vec(&body).unwrap_or_default();
+                                write_http(stream, status, &bytes).await
+                            }
+                        };
+                    }
+                    "reject" => {
+                        let reviewer = payload
+                            .get("reviewer")
+                            .or_else(|| payload.get("approver"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("reviewer");
+                        let reason = payload
+                            .get("reason")
+                            .and_then(Value::as_str)
+                            .unwrap_or("rejected by human reviewer");
+                        return match queue.reject(id, reviewer, reason) {
+                            Ok(prop) => {
+                                let bytes = serde_json::to_vec(&prop).unwrap_or_default();
+                                write_http(stream, 200, &bytes).await
+                            }
+                            Err(err) => {
+                                let (status, body) = guard_err_http(err);
+                                let bytes = serde_json::to_vec(&body).unwrap_or_default();
+                                write_http(stream, status, &bytes).await
+                            }
+                        };
+                    }
+                    "execute" => {
+                        let Some(expected_sha) = payload.get("sql_sha256").and_then(Value::as_str)
+                        else {
+                            return write_http(
+                                stream,
+                                400,
+                                br#"{"error":"missing required 'sql_sha256' in execute request body"}"#,
+                            )
+                            .await;
+                        };
+                        return match server
+                            .toolbox
+                            .execute_approved_proposal(id, expected_sha)
+                            .await
+                        {
+                            Ok((proposal, rows_affected)) => {
+                                let bytes = serde_json::to_vec(&json!({
+                                    "proposal": proposal,
+                                    "rows_affected": rows_affected,
+                                }))
+                                .unwrap_or_default();
+                                write_http(stream, 200, &bytes).await
+                            }
+                            Err(err) => {
+                                let (status, body) = guard_err_http(err);
+                                let bytes = serde_json::to_vec(&body).unwrap_or_default();
+                                write_http(stream, status, &bytes).await
+                            }
+                        };
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    write_http(
+        stream,
+        404,
+        br#"{"error":"unknown approvals route; use GET /v1/approvals, GET /v1/approvals/<id>, or POST /v1/approvals/<id>/{approve,reject,execute}"}"#,
     )
     .await
 }

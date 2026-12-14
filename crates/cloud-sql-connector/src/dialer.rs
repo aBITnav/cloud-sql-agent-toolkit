@@ -177,6 +177,12 @@ impl Dialer {
         &self.inner.admin_api
     }
 
+    /// Clone the underlying [`TokenProvider`] used by this dialer (shares ADC/WIF/impersonation
+    /// credentials with helpers such as [`crate::SecretManagerClient`]).
+    pub fn token_provider(&self) -> Arc<dyn TokenProvider> {
+        self.inner.admin_api.token_provider()
+    }
+
     /// Return the default [`AuthType`] configured on this dialer.
     pub fn default_auth_type(&self) -> AuthType {
         self.inner.default_auth_type

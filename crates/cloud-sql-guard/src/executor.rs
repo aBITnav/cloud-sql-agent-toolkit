@@ -654,6 +654,55 @@ impl SafePgExecutor {
         }
     }
 
+    /// Execute a **human-approved** SQL statement (previously verified by [`crate::ApprovalQueue`])
+    /// inside a transaction with a defensive `lock_timeout = '3s'`, emitting a structured
+    /// [`AuditEvent`] (`action: "execute_approved_write"`).
+    pub async fn execute_approved_sql(&self, sql: &str) -> Result<Option<u64>> {
+        let started = Instant::now();
+        let client = self
+            .connect_client(&SessionPolicy::standard(), false)
+            .await?;
+
+        client
+            .batch_execute("BEGIN; SET LOCAL lock_timeout = '3s';")
+            .await?;
+        let tagged = self.tag_sql(sql, Some("execute_approved_write"));
+        match client.simple_query(&tagged).await {
+            Ok(messages) => {
+                client.batch_execute("COMMIT;").await?;
+                let rows_affected = messages.iter().find_map(|m| match m {
+                    SimpleQueryMessage::CommandComplete(n) => Some(*n),
+                    _ => None,
+                });
+                self.emit_audit(
+                    "execute_approved_write",
+                    AuditDecision::Allow,
+                    Vec::new(),
+                    rows_affected.unwrap_or(0) as usize,
+                    Vec::new(),
+                    0,
+                    started,
+                    None,
+                );
+                Ok(rows_affected)
+            }
+            Err(err) => {
+                let _ = client.batch_execute("ROLLBACK;").await;
+                self.emit_audit(
+                    "execute_approved_write",
+                    AuditDecision::Deny,
+                    Vec::new(),
+                    0,
+                    Vec::new(),
+                    0,
+                    started,
+                    Some(err.to_string()),
+                );
+                Err(GuardError::Postgres(err))
+            }
+        }
+    }
+
     /// Collect a complete [`SchemaSnapshot`] for `schema` (defaults to `"public"`) over mTLS 1.3,
     /// ready to pass into [`crate::diff_schemas`].
     pub async fn snapshot_schema(&self, schema: Option<&str>) -> Result<SchemaSnapshot> {

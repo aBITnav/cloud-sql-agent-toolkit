@@ -2,7 +2,29 @@
 
 All notable changes to `cloud-sql-rust-connector` are documented in this file.
 
-## [Unreleased] — Full MCP Spec (Resources/Prompts/OAuth 2.1), pgvector, Offline Emulator, R/W Splitting, PITR Branching, AlloyDB & Prometheus Metrics
+## [Unreleased] — GCP & Agentic Platform Suite (HITL Approvals, Semantic Layer, Agent Memory, WIF/IAM/Drift/BQ Ops, Sandboxes, Cloud Logging & Secret Manager)
+
+### Added
+- **Human-in-the-Loop (HITL) Write Approval Queue (`cloud-sql-guard::approval`, `cloud-sql-mcp`)**:
+  - Cryptographically SHA-256 hash-bound write staging (`ApprovalQueue`, `WriteProposal`, `sql_sha256_hex`) with idempotency keys, pre-flight Migration Lock Linting, Backup/PITR safety verification, and `BEGIN…ROLLBACK` dry-run previews.
+  - Added MCP tools `propose_write` & `list_proposals` (`--enable-approvals`), Bearer-authenticated HTTP review routes (`GET /v1/approvals`, `GET /v1/approvals/<id>`, `POST /v1/approvals/<id>/{approve,reject,execute}`), and `SafePgExecutor::execute_approved_sql` (with `SET LOCAL lock_timeout = '3s'` and guaranteed at-most-once execution).
+- **Declarative Business Semantic Layer & Deterministic Mediated NL2SQL (`cloud-sql-guard::semantic`, `cloud-sql-mcp`)**:
+  - Added `SemanticLayer`, `SemanticEntity`, `SemanticJoin`, `SemanticDimension`, `SemanticMetric`, and `compile_metric_query` enforcing mandatory metric filters, governed join paths, and typed dimension filters without LLM join hallucinations.
+  - Added MCP tool `query_metric`, MCP Resource `cloudsql://semantic/catalog`, `--semantic-layer <path>`, and ready-to-copy `docs/mcp-configs/semantic-layer.example.json`.
+- **Persistent Agent Memory & Workflow Checkpointer (`cloud-sql-guard::agent_memory`, `cloud-sql-mcp`)**:
+  - Added `SqliteAgentMemoryStore` (idempotent `save_checkpoint` / `load_latest_checkpoint` / `resume_from_step` + tenant-scoped long-term memory with automatic PII redaction & prompt-injection scrubbing before persistence + Reciprocal Rank Fusion hybrid keyword & cosine vector recall) alongside production `postgres_agent_memory_ddl(dim)` for Cloud SQL / AlloyDB `pgvector`.
+  - Added MCP tools `remember_fact` & `recall_memories` (`--memory-db <path>`).
+- **GCP Platform & DevOps Operations Suite (`cargo-cloud-sql::gcp_ops`)**:
+  - `cargo cloud-sql wif-init`: generates keyless GitHub Actions Workload Identity Federation bootstrap scripts & CI workflows with hijack-proof numeric `assertion.repository_id` CEL guards.
+  - `cargo cloud-sql iam-audit`: audits the end-to-end GCP IAM -> Cloud SQL flag -> PostgreSQL `pg_roles` privilege chain (`IAM001`–`IAM003`: flags superuser, `BYPASSRLS`, and unlimited `CONNECTION LIMIT -1` on agent/IAM roles).
+  - `cargo cloud-sql tf-drift`: detects live Cloud SQL Admin API flag, backup/PITR, Managed Connection Pooling, and tier drift against a declarative JSON spec (`--spec`, `--fail-on-drift`).
+  - `cargo cloud-sql bq-query`: generates BigQuery Federated `EXTERNAL_QUERY` SQL for analyzing Cloud SQL operational tables or `agent_checkpoints`.
+- **Per-Agent Scratch Sandboxes, GCP Cloud Logging Structured JSON & Secret Manager URI Resolution**:
+  - `cargo cloud-sql sandbox create | ls | prune`: isolated TTL-expiring local SQLite scratch databases per agent session, optionally pre-seeded with PII-scrubbed rows from Cloud SQL over mTLS 1.3.
+  - `GcpCloudLoggingAuditSink` & `format_gcp_cloud_logging_entry` (`cloud-sql-mcp --log-format gcp-json --gcp-project <id>`): emits native GCP Cloud Logging JSON (`severity`, `logging.googleapis.com/labels`, `logging.googleapis.com/trace`, `cloud_sql_audit`).
+  - `SecretManagerClient` (`cloud-sql-connector::secrets`): resolves `sm://projects/{project}/secrets/{secret}[/versions/{version}]` URIs natively using ADC/WIF/impersonation credentials (wired into `cloud-sql-mcp --http-auth-token` and `--password`).
+
+## [0.5.0] — Full MCP Spec (Resources/Prompts/OAuth 2.1), pgvector, Offline Emulator, R/W Splitting, PITR Branching, AlloyDB & Prometheus Metrics
 
 ### Added
 - **Full MCP Spec Completeness & `pgvector` AI Guardrails (`cloud-sql-mcp`, `cloud-sql-guard`)**:

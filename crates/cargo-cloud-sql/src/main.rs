@@ -2,10 +2,12 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use cargo_cloud_sql::{
-    build_child_env, execute_doctor, execute_guarded_command, execute_insights, execute_lint_path,
-    execute_list_instances, execute_schema_diff, format_doctor_human, parse_human_duration,
-    pull_sanitized_sample, CloudSqlEmulator, ConnectionEnvSpec, EmulatorConfig, EngineKind,
-    PullSampleOptions, RunCommandOptions, RunOutcome,
+    audit_iam_chain, build_child_env, check_tf_drift, create_agent_sandbox, execute_doctor,
+    execute_guarded_command, execute_insights, execute_lint_path, execute_list_instances,
+    execute_schema_diff, format_doctor_human, generate_bq_federated_sql, generate_wif_scaffold,
+    list_agent_sandboxes, parse_human_duration, prune_expired_sandboxes, pull_sanitized_sample,
+    CloudSqlEmulator, ConnectionEnvSpec, DesiredInstanceSpec, EmulatorConfig, EngineKind,
+    PullSampleOptions, RunCommandOptions, RunOutcome, WifScaffoldOptions,
 };
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use cloud_sql_connector::{BranchCreateOptions, DialOptions, Dialer, IpType, RefreshStrategy};
@@ -109,6 +111,26 @@ enum Commands {
 
     /// Manage Neon-style ephemeral PITR Cloud SQL database branches (create, ls, delete, prune).
     Branch(BranchArgs),
+
+    /// Generate keyless GitHub Actions Workload Identity Federation (WIF) bootstrap commands and
+    /// CI migration workflow YAML with hijack-proof numeric repository_id CEL guards.
+    WifInit(WifInitArgs),
+
+    /// Audit the end-to-end GCP IAM -> Cloud SQL flag -> PostgreSQL pg_roles privilege chain to
+    /// detect over-privileged superuser/BYPASSRLS or unlimited-connection agent accounts.
+    IamAudit(IamAuditArgs),
+
+    /// Detect live Cloud SQL flag, backup/PITR, tier, and Managed Connection Pooling drift
+    /// against a declarative Terraform / IaC JSON specification.
+    TfDrift(TfDriftArgs),
+
+    /// Generate a BigQuery Federated EXTERNAL_QUERY statement for analyzing Cloud SQL operational
+    /// tables or agent_checkpoints directly from BigQuery.
+    BqQuery(BqQueryArgs),
+
+    /// Manage isolated per-agent TTL-expiring SQLite scratch sandboxes (create, ls, prune),
+    /// optionally pre-seeded with PII-scrubbed rows from Cloud SQL.
+    Sandbox(SandboxArgs),
 }
 
 #[derive(Debug, Args)]
@@ -454,6 +476,169 @@ enum BranchAction {
         /// Preview expired branches without deleting.
         #[arg(long, default_value_t = false)]
         dry_run: bool,
+        /// Emit structured JSON output.
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Args)]
+struct WifInitArgs {
+    /// GCP project ID.
+    #[arg(long, env = "GOOGLE_CLOUD_PROJECT")]
+    project: String,
+
+    /// GCP project number (for the full WIF provider resource path).
+    #[arg(long)]
+    project_number: String,
+
+    /// Cloud SQL instance connection name (`project:region:instance`).
+    #[arg(short, long, env = "CLOUDSQL_INSTANCE")]
+    instance: String,
+
+    /// GitHub repository (`owner/repo`).
+    #[arg(long)]
+    repo: String,
+
+    /// Numeric GitHub repository ID (prevents repo-rename hijack in CEL conditions).
+    #[arg(long)]
+    repo_id: String,
+
+    /// Target GCP service account name (without `@project.iam.gserviceaccount.com`).
+    #[arg(long, default_value = "cloudsql-ci-migrator")]
+    sa_name: String,
+
+    /// WIF pool ID.
+    #[arg(long, default_value = "github-pool")]
+    pool_id: String,
+
+    /// WIF provider ID.
+    #[arg(long, default_value = "github-oidc")]
+    provider_id: String,
+
+    /// Emit structured JSON output containing both bootstrap script and workflow YAML.
+    #[arg(long, default_value_t = false)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+struct IamAuditArgs {
+    #[command(flatten)]
+    conn: ConnectionCommon,
+
+    /// Emit structured JSON output.
+    #[arg(long, default_value_t = false)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+struct TfDriftArgs {
+    /// Cloud SQL instance connection name (`project:region:instance`).
+    #[arg(short, long, env = "CLOUDSQL_INSTANCE")]
+    instance: String,
+
+    /// Path to a JSON DesiredInstanceSpec file.
+    #[arg(long)]
+    spec: PathBuf,
+
+    /// Exit with code 1 if any configuration drift is detected.
+    #[arg(long, default_value_t = false)]
+    fail_on_drift: bool,
+
+    /// Emit structured JSON output.
+    #[arg(long, default_value_t = false)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+struct BqQueryArgs {
+    /// BigQuery external connection ID (e.g., `my-proj.us.prod-pg-conn`).
+    #[arg(short, long)]
+    connection: String,
+
+    /// Inner PostgreSQL/MySQL SELECT SQL query to push down to Cloud SQL.
+    #[arg(short, long)]
+    sql: String,
+
+    /// Optional outer BigQuery LIMIT clause.
+    #[arg(short, long)]
+    limit: Option<usize>,
+}
+
+#[derive(Debug, Args)]
+struct SandboxArgs {
+    #[command(subcommand)]
+    action: SandboxAction,
+}
+
+#[derive(Debug, Subcommand)]
+enum SandboxAction {
+    /// Create an isolated per-agent SQLite scratch sandbox (optionally seeded with PII-scrubbed
+    /// Cloud SQL rows).
+    Create {
+        /// Unique agent session identifier (e.g., `agent-42`).
+        session_id: String,
+
+        /// Root directory storing agent sandboxes.
+        #[arg(long, default_value = ".csql-sandboxes")]
+        dir: PathBuf,
+
+        /// Sandbox TTL before `sandbox prune` removes it (e.g., 2h, 30m, 1d).
+        #[arg(long, default_value = "2h")]
+        ttl: String,
+
+        /// Optional Cloud SQL instance to seed PII-scrubbed sample rows from over mTLS 1.3.
+        #[arg(long)]
+        from_instance: Option<String>,
+
+        /// Database username (used when --from-instance is provided).
+        #[arg(short, long, env = "CLOUDSQL_USER", default_value = "postgres")]
+        user: String,
+
+        /// Database password (used when --from-instance is provided).
+        #[arg(long, env = "CLOUDSQL_PASSWORD")]
+        password: Option<String>,
+
+        /// Database name (used when --from-instance is provided).
+        #[arg(short, long, env = "CLOUDSQL_DB", default_value = "postgres")]
+        db: String,
+
+        /// Enable IAM authentication when seeding from --from-instance.
+        #[arg(long, env = "CLOUDSQL_IAM", default_value_t = true)]
+        iam: bool,
+
+        /// Network IP type when seeding from --from-instance.
+        #[arg(long, value_enum, env = "CLOUDSQL_IP_TYPE", default_value_t = IpArg::Public)]
+        ip: IpArg,
+
+        /// Comma-separated tables to seed when --from-instance is set.
+        #[arg(long, value_delimiter = ',')]
+        tables: Vec<String>,
+
+        /// Maximum PII-scrubbed rows per table when seeding.
+        #[arg(long, default_value_t = 100)]
+        rows: usize,
+
+        /// Emit structured JSON output.
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// List active and expired per-agent scratch sandboxes.
+    Ls {
+        /// Root directory storing agent sandboxes.
+        #[arg(long, default_value = ".csql-sandboxes")]
+        dir: PathBuf,
+
+        /// Emit structured JSON output.
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Remove expired per-agent scratch sandboxes.
+    Prune {
+        /// Root directory storing agent sandboxes.
+        #[arg(long, default_value = ".csql-sandboxes")]
+        dir: PathBuf,
+
         /// Emit structured JSON output.
         #[arg(long, default_value_t = false)]
         json: bool,
@@ -1012,6 +1197,198 @@ async fn run_cli(cli: &Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                 }
             }
             dialer.close().await;
+            Ok(ExitCode::SUCCESS)
+        }
+
+        Commands::WifInit(args) => {
+            let output = generate_wif_scaffold(&WifScaffoldOptions {
+                project: args.project.clone(),
+                project_number: args.project_number.clone(),
+                instance: args.instance.clone(),
+                github_repo: args.repo.clone(),
+                github_repo_id: args.repo_id.clone(),
+                service_account_name: args.sa_name.clone(),
+                pool_id: args.pool_id.clone(),
+                provider_id: args.provider_id.clone(),
+            });
+            if args.json {
+                println!("{}", serde_json::to_string_pretty(&output)?);
+            } else {
+                println!("# === 1. GCP Workload Identity Federation Bootstrap ===");
+                println!("{}", output.gcloud_bootstrap_script);
+                println!("# === 2. .github/workflows/cloudsql-migrate.yml ===");
+                println!("{}", output.github_actions_yaml);
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+
+        Commands::IamAudit(args) => {
+            let dialer = build_dialer(
+                cli,
+                args.conn.iam,
+                args.conn.ip.into(),
+                RefreshStrategy::Lazy,
+            )
+            .await?;
+            let mut exec = SafePgExecutor::new(
+                dialer.clone(),
+                &args.conn.instance,
+                &args.conn.user,
+                &args.conn.db,
+            );
+            if let Some(pw) = &args.conn.password {
+                exec = exec.with_password(pw);
+            }
+            let report = audit_iam_chain(&dialer, &exec).await?;
+            dialer.close().await;
+
+            if args.json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!(
+                    "IAM Chain Audit — {} (iam_flag_enabled={}, passed={})",
+                    report.instance, report.iam_flag_enabled, report.passed
+                );
+                for f in &report.findings {
+                    println!(
+                        "  [{}] {} ({}): {}",
+                        f.severity.to_uppercase(),
+                        f.rule_id,
+                        f.target,
+                        f.message
+                    );
+                    println!("       Fix: {}", f.remediation);
+                }
+            }
+            if report.passed {
+                Ok(ExitCode::SUCCESS)
+            } else {
+                Ok(ExitCode::FAILURE)
+            }
+        }
+
+        Commands::TfDrift(args) => {
+            let desired = DesiredInstanceSpec::from_file(&args.spec)?;
+            let dialer = build_dialer(cli, false, IpType::Public, RefreshStrategy::Lazy).await?;
+            let parsed = dialer.resolve_target(&args.instance).await?;
+            let resource = dialer.admin_api().get_instance(&parsed).await?;
+            let report = check_tf_drift(&resource, &desired);
+            dialer.close().await;
+
+            if args.json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else if !report.has_drift {
+                println!("No configuration drift detected for '{}'.", report.instance);
+            } else {
+                println!(
+                    "Configuration drift detected for '{}' ({} finding(s)):",
+                    report.instance,
+                    report.findings.len()
+                );
+                for f in &report.findings {
+                    println!(
+                        "  [{}] {}: expected='{}', actual='{}'",
+                        f.category, f.key, f.expected, f.actual
+                    );
+                }
+            }
+            if args.fail_on_drift && report.has_drift {
+                Ok(ExitCode::FAILURE)
+            } else {
+                Ok(ExitCode::SUCCESS)
+            }
+        }
+
+        Commands::BqQuery(args) => {
+            let sql = generate_bq_federated_sql(&args.connection, &args.sql, args.limit);
+            println!("{sql}");
+            Ok(ExitCode::SUCCESS)
+        }
+
+        Commands::Sandbox(args) => {
+            match &args.action {
+                SandboxAction::Create {
+                    session_id,
+                    dir,
+                    ttl,
+                    from_instance,
+                    user,
+                    password,
+                    db,
+                    iam,
+                    ip,
+                    tables,
+                    rows,
+                    json: as_json,
+                } => {
+                    let ttl_dur = parse_human_duration(ttl)?;
+                    let info = if let Some(inst) = from_instance {
+                        let dialer =
+                            build_dialer(cli, *iam, (*ip).into(), RefreshStrategy::Lazy).await?;
+                        let mut exec = SafePgExecutor::new(dialer.clone(), inst, user, db);
+                        if let Some(pw) = password {
+                            exec = exec.with_password(pw);
+                        }
+                        let res = create_agent_sandbox(
+                            dir,
+                            session_id,
+                            ttl_dur,
+                            Some((&exec, *rows, tables.clone())),
+                        )
+                        .await?;
+                        dialer.close().await;
+                        res
+                    } else {
+                        create_agent_sandbox(dir, session_id, ttl_dur, None).await?
+                    };
+
+                    if *as_json {
+                        println!("{}", serde_json::to_string_pretty(&info)?);
+                    } else {
+                        println!(
+                            "Created agent sandbox '{}' -> {} (seeded_rows={}, expires={})",
+                            info.session_id,
+                            info.sqlite_path.display(),
+                            info.seeded_rows,
+                            info.expires_at.to_rfc3339()
+                        );
+                    }
+                }
+                SandboxAction::Ls { dir, json: as_json } => {
+                    let sandboxes = list_agent_sandboxes(dir)?;
+                    if *as_json {
+                        println!("{}", serde_json::to_string_pretty(&sandboxes)?);
+                    } else if sandboxes.is_empty() {
+                        println!("No agent sandboxes found in '{}'.", dir.display());
+                    } else {
+                        println!(
+                            "{:<24} {:<8} {:<10} SQLITE PATH",
+                            "SESSION", "ROWS", "EXPIRED"
+                        );
+                        for s in &sandboxes {
+                            println!(
+                                "{:<24} {:<8} {:<10} {}",
+                                s.session_id,
+                                s.seeded_rows,
+                                s.is_expired,
+                                s.sqlite_path.display()
+                            );
+                        }
+                    }
+                }
+                SandboxAction::Prune { dir, json: as_json } => {
+                    let report = prune_expired_sandboxes(dir)?;
+                    if *as_json {
+                        println!("{}", serde_json::to_string_pretty(&report)?);
+                    } else {
+                        println!(
+                            "Pruned {} expired sandbox(es); {} active kept.",
+                            report.removed.len(),
+                            report.kept.len()
+                        );
+                    }
+                }
+            }
             Ok(ExitCode::SUCCESS)
         }
     }
