@@ -2,6 +2,19 @@
 
 All notable changes to `cloud-sql-rust-connector` are documented in this file.
 
+## [Unreleased] — Phase 3 & Phase 4 Hardening + SQLite-Backed E2E Verification
+
+### Added
+- **`cloud-sql-tokio-postgres`**:
+  - Added `bb8` managed connection pool adapter (`CloudSqlBb8Manager` / `CloudSqlBb8Pool`, enabled by default via the `bb8` feature) alongside `deadpool` and zero-copy `Config::connect_raw`.
+- **`cargo-cloud-sql`**:
+  - Exported testable library entrypoints (`execute_doctor`, `execute_list_instances`, `execute_guarded_command`, `format_doctor_human`) and added full end-to-end integration tests (`tests/cli_integration.rs`) covering `doctor`, `ls`, `run --verify-backup --readonly-locked`, and fail-closed backup verification before spawning child processes.
+- **End-to-End SQLite-Backed & DR/Failover Test Suite**:
+  - `cloud-sql-guard/tests/sqlite_backed_mtls.rs`: In-process mTLS 1.3 PostgreSQL v3 server backed by a real in-memory SQLite database (`sqlx::SqlitePool`), verifying progressive schema discovery, real `GROUP BY` aggregations, `max_rows` truncation, column + inline regex PII redaction, real `BEGIN…ROLLBACK` dry-runs leaving 0 committed rows, AST `DELETE` blocking, and `SQLSTATE 25006` on `connect_readonly_locked`.
+  - `cloud-sql-mcp/tests/sqlite_mcp_agent_flow.rs`: Multi-turn MCP `2025-03-26` agent session backed by real SQLite (`list_tables` → `describe_table` → `query_readonly` → PII redaction → `dry_run_migration` rollback check).
+  - `cloud-sql-sea-orm/tests/sea_orm_sqlite_crud.rs`: Real SeaORM SQLite CRUD + ACID transaction rollback verification alongside `CloudSqlSeaOrmConnection`.
+  - `cloud-sql-connector/tests/phase4_dr_and_replicas.rs`: Live DNS TXT Advanced DR switchover between distinct mTLS 1.3 servers (`primary-a` → `primary-b`) and `ReplicaRouter` automatic failover + `CSQL_NO_REPLICA_AVAILABLE` enforcement.
+
 ## [0.3.0] — Enterprise Parity, SeaORM, MySQL MCP & Launch Packaging
 
 ### Added
