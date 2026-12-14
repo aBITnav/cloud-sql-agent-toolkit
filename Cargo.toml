@@ -4,13 +4,14 @@ members = [
     "crates/cloud-sql-connector",
     "crates/cloud-sql-tokio-postgres",
     "crates/cloud-sql-sqlx",
+    "crates/cloud-sql-sea-orm",
     "crates/cloud-sql-guard",
     "crates/cloud-sql-mcp",
     "crates/cargo-cloud-sql",
 ]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 rust-version = "1.80"
 license = "MIT"
@@ -22,11 +23,13 @@ categories = ["database", "network-programming", "asynchronous"]
 async-trait = "0.1"
 chrono = { version = "0.4", default-features = false, features = ["clock", "serde", "std"] }
 clap = { version = "4", features = ["derive", "env"] }
-cloud-sql-connector = { version = "0.2.0", path = "crates/cloud-sql-connector" }
-cloud-sql-guard = { version = "0.2.0", path = "crates/cloud-sql-guard" }
-cloud-sql-tokio-postgres = { version = "0.2.0", path = "crates/cloud-sql-tokio-postgres" }
+cloud-sql-connector = { version = "0.3.0", path = "crates/cloud-sql-connector" }
+cloud-sql-guard = { version = "0.3.0", path = "crates/cloud-sql-guard" }
+cloud-sql-sqlx = { version = "0.3.0", path = "crates/cloud-sql-sqlx", default-features = false }
+cloud-sql-tokio-postgres = { version = "0.3.0", path = "crates/cloud-sql-tokio-postgres" }
 deadpool = "0.12"
 gcp_auth = "0.12"
+hickory-resolver = "0.25"
 rand = "0.8"
 rcgen = { version = "0.13", features = ["x509-parser"] }
 regex = "1"
@@ -36,6 +39,7 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 rustls-pemfile = "2"
 rustls-pki-types = "1"
 rustls-webpki = { version = "0.102", default-features = false, features = ["ring", "std"] }
+sea-orm = { version = "1.1", default-features = false, features = ["runtime-tokio-rustls"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 socket2 = "0.5"

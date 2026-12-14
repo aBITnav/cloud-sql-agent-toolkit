@@ -1,11 +1,12 @@
-//! MCP JSON-RPC 2.0 server dispatcher with `stdio` and Streamable HTTP transports.
+//! MCP JSON-RPC 2.0 server dispatcher with `stdio` (`serve_io`) and Streamable HTTP
+//! (optional Bearer token auth + `/healthz`) transports.
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
 use serde_json::{json, Value};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 use tracing::{debug, info, warn};
 
@@ -18,6 +19,7 @@ pub struct McpServer {
     name: String,
     version: String,
     toolbox: Arc<CloudSqlToolbox>,
+    http_auth_token: Option<Arc<String>>,
 }
 
 impl McpServer {
@@ -27,7 +29,18 @@ impl McpServer {
             name: "cloud-sql-mcp".to_string(),
             version: env!("CARGO_PKG_VERSION").to_string(),
             toolbox: Arc::new(toolbox),
+            http_auth_token: None,
         }
+    }
+
+    /// Require `Authorization: Bearer <token>` on `POST /mcp` when serving Streamable HTTP
+    /// (`GET /healthz` remains open for Cloud Run startup/liveness probes).
+    pub fn with_http_auth_token(mut self, token: impl Into<String>) -> Self {
+        let trimmed = token.into();
+        if !trimmed.is_empty() {
+            self.http_auth_token = Some(Arc::new(trimmed));
+        }
+        self
     }
 
     /// Borrow the underlying [`CloudSqlToolbox`].
@@ -38,7 +51,6 @@ impl McpServer {
     /// Process a single JSON-RPC 2.0 request frame.
     /// Returns `None` for JSON-RPC notifications (frames without an `id`).
     pub async fn handle_request(&self, req: JsonRpcRequest) -> Option<JsonRpcResponse> {
-        // Notifications (no id) require no response.
         let id = req.id?;
 
         if req.jsonrpc != "2.0" {
@@ -103,16 +115,21 @@ impl McpServer {
     }
 
     /// Serve line-delimited JSON-RPC 2.0 MCP frames over `stdin` / `stdout`.
-    ///
-    /// Note: all tracing/logging MUST write to `stderr` so `stdout` carries pure JSON-RPC frames.
     pub async fn serve_stdio(&self) -> std::io::Result<()> {
-        let stdin = tokio::io::stdin();
-        let mut stdout = tokio::io::stdout();
-        let mut reader = BufReader::new(stdin).lines();
-
         info!("cloud-sql-mcp listening on stdio");
+        self.serve_io(tokio::io::stdin(), tokio::io::stdout()).await
+    }
 
-        while let Some(line) = reader.next_line().await? {
+    /// Serve line-delimited JSON-RPC 2.0 MCP frames over any async reader/writer pair (powers
+    /// [`McpServer::serve_stdio`] and deterministic in-memory `tokio::io::duplex` tests).
+    pub async fn serve_io<R, W>(&self, reader: R, mut writer: W) -> std::io::Result<()>
+    where
+        R: AsyncRead + Unpin,
+        W: AsyncWrite + Unpin,
+    {
+        let mut lines = BufReader::new(reader).lines();
+
+        while let Some(line) = lines.next_line().await? {
             let trimmed = line.trim();
             if trimmed.is_empty() {
                 continue;
@@ -129,9 +146,9 @@ impl McpServer {
             if let Some(resp) = response {
                 let serialized = serde_json::to_string(&resp)
                     .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-                stdout.write_all(serialized.as_bytes()).await?;
-                stdout.write_all(b"\n").await?;
-                stdout.flush().await?;
+                writer.write_all(serialized.as_bytes()).await?;
+                writer.write_all(b"\n").await?;
+                writer.flush().await?;
             }
         }
         Ok(())
@@ -144,11 +161,14 @@ impl McpServer {
         self.serve_http_listener(listener).await
     }
 
-    /// Serve Streamable HTTP MCP requests on an already-bound [`TcpListener`] (great for tests
-    /// binding `127.0.0.1:0`).
+    /// Serve Streamable HTTP MCP requests on an already-bound [`TcpListener`].
     pub async fn serve_http_listener(&self, listener: TcpListener) -> std::io::Result<()> {
         let addr = listener.local_addr()?;
-        info!(addr = %addr, "cloud-sql-mcp Streamable HTTP listening on /mcp");
+        info!(
+            addr = %addr,
+            auth_enabled = self.http_auth_token.is_some(),
+            "cloud-sql-mcp Streamable HTTP listening on /mcp"
+        );
 
         loop {
             let (mut stream, peer) = listener.accept().await?;
@@ -160,6 +180,30 @@ impl McpServer {
             });
         }
     }
+
+    fn verify_bearer(&self, auth_header: Option<&str>) -> bool {
+        let Some(expected) = &self.http_auth_token else {
+            return true;
+        };
+        let Some(header) = auth_header else {
+            return false;
+        };
+        let Some(provided) = header.strip_prefix("Bearer ") else {
+            return false;
+        };
+        constant_time_eq(provided.as_bytes(), expected.as_bytes())
+    }
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
 }
 
 async fn handle_http_conn(
@@ -216,6 +260,15 @@ async fn handle_http_conn(
     }
 
     if method == "POST" && (path == "/mcp" || path == "/") {
+        if !server.verify_bearer(headers.get("authorization").map(String::as_str)) {
+            return write_http(
+                stream,
+                401,
+                br#"{"error":"unauthorized: invalid or missing Bearer token"}"#,
+            )
+            .await;
+        }
+
         match serde_json::from_slice::<JsonRpcRequest>(&body) {
             Ok(req) => match server.handle_request(req).await {
                 Some(resp) => {
@@ -257,6 +310,7 @@ async fn write_http(
         200 => "OK",
         202 => "Accepted",
         400 => "Bad Request",
+        401 => "Unauthorized",
         404 => "Not Found",
         431 => "Request Header Fields Too Large",
         _ => "Error",

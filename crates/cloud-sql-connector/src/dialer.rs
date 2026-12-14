@@ -18,7 +18,7 @@ use tracing::{debug, warn};
 use crate::admin_api::{AdminApiClient, InstanceResource};
 #[cfg(feature = "gcp-adc")]
 use crate::auth::GcpAdcTokenProvider;
-use crate::auth::TokenProvider;
+use crate::auth::{ImpersonatedTokenProvider, TokenProvider};
 use crate::cache::{InstanceCache, InstanceMetadata};
 use crate::config::{
     AuthType, DialOptions, IpType, RefreshStrategy, CLOUD_SQL_SERVER_PORT,
@@ -28,6 +28,9 @@ use crate::crypto::ClientKeyPair;
 use crate::diagnostics::{
     check_backup_safety, run_diagnostics, BackupSafetyReport, DiagOptions, DiagnosticsReport,
 };
+#[cfg(feature = "dns-resolution")]
+use crate::dns::SystemDnsTxtResolver;
+use crate::dns::{resolve_instance_target, DnsTxtResolver};
 use crate::error::{Error, Result};
 use crate::instance::InstanceConnectionName;
 use crate::proxy::LocalProxy;
@@ -107,6 +110,7 @@ impl AsyncWrite for CloudSqlStream {
 struct DialerInner {
     admin_api: AdminApiClient,
     cache: InstanceCache,
+    dns_resolver: Option<Arc<dyn DnsTxtResolver>>,
     default_ip_types: Vec<IpType>,
     default_auth_type: AuthType,
     default_dial_timeout: Duration,
@@ -192,14 +196,20 @@ impl Dialer {
         instance: &str,
         max_age: Duration,
     ) -> Result<BackupSafetyReport> {
-        let parsed = InstanceConnectionName::parse(instance)?;
+        let parsed = self.resolve_target(instance).await?;
         check_backup_safety(self, &parsed, max_age).await
+    }
+
+    /// Resolve a target string that is either a canonical `project:region:instance` name or a
+    /// custom domain name backed by a Cloud SQL DNS TXT record (e.g., `primary.db.internal`).
+    pub async fn resolve_target(&self, target: &str) -> Result<InstanceConnectionName> {
+        resolve_instance_target(target, self.inner.dns_resolver.as_deref()).await
     }
 
     /// Pre-warm the certificate & connection metadata cache for an instance so subsequent
     /// [`Dialer::connect`] calls complete without waiting for Admin API round-trips.
     pub async fn warmup(&self, instance: &str) -> Result<()> {
-        let parsed = InstanceConnectionName::parse(instance)?;
+        let parsed = self.resolve_target(instance).await?;
         let _ = self
             .inner
             .cache
@@ -225,7 +235,7 @@ impl Dialer {
             return Err(Error::Closed);
         }
 
-        let parsed = InstanceConnectionName::parse(instance)?;
+        let parsed = self.resolve_target(instance).await?;
         let auth_type = options.auth_type.unwrap_or(self.inner.default_auth_type);
         let ip_types = options
             .ip_types
@@ -281,7 +291,7 @@ impl Dialer {
         options: DialOptions,
         port: u16,
     ) -> Result<LocalProxy> {
-        let parsed = InstanceConnectionName::parse(instance)?;
+        let parsed = self.resolve_target(instance).await?;
         LocalProxy::bind_tcp_on_port(self.clone(), parsed, options, port).await
     }
 
@@ -371,6 +381,9 @@ pub struct DialerBuilder {
     auth_type: AuthType,
     refresh_strategy: RefreshStrategy,
     token_provider: Option<Arc<dyn TokenProvider>>,
+    impersonate_service_account: Option<String>,
+    iam_credentials_base_url: Option<String>,
+    dns_resolver: Option<Arc<dyn DnsTxtResolver>>,
     admin_api_base_url: String,
     dial_timeout: Duration,
     keepalive: Option<Duration>,
@@ -387,6 +400,9 @@ impl Default for DialerBuilder {
             auth_type: AuthType::Password,
             refresh_strategy: RefreshStrategy::Background,
             token_provider: None,
+            impersonate_service_account: None,
+            iam_credentials_base_url: None,
+            dns_resolver: None,
             admin_api_base_url: DEFAULT_ADMIN_API_BASE_URL.to_string(),
             dial_timeout: DEFAULT_DIAL_TIMEOUT,
             keepalive: Some(DEFAULT_KEEPALIVE),
@@ -454,6 +470,26 @@ impl DialerBuilder {
         self
     }
 
+    /// Impersonate a target GCP service account (e.g., `agent-ro@my-proj.iam.gserviceaccount.com`)
+    /// using the IAM Credentials API (`generateAccessToken`), eliminating static JSON key files.
+    pub fn with_impersonate_service_account(mut self, service_account: impl Into<String>) -> Self {
+        self.impersonate_service_account = Some(service_account.into());
+        self
+    }
+
+    /// Override the IAM Credentials API base URL used by service account impersonation.
+    pub fn with_iam_credentials_base_url(mut self, url: impl Into<String>) -> Self {
+        self.iam_credentials_base_url = Some(url.into());
+        self
+    }
+
+    /// Supply a custom [`DnsTxtResolver`] for resolving custom domain names (e.g., DR write
+    /// endpoints like `primary.db.internal` → `project:region:instance`).
+    pub fn with_dns_resolver(mut self, resolver: Arc<dyn DnsTxtResolver>) -> Self {
+        self.dns_resolver = Some(resolver);
+        self
+    }
+
     /// Override the Cloud SQL Admin API base URL (e.g., Private Google Access / universe domain / mock server).
     pub fn with_admin_api_base_url(mut self, url: impl Into<String>) -> Self {
         self.admin_api_base_url = url.into();
@@ -493,7 +529,7 @@ impl DialerBuilder {
     /// Build the [`Dialer`], generating the per-process in-memory 2048-bit RSA keypair and
     /// initializing Google Cloud credentials (if no custom [`TokenProvider`] was provided).
     pub async fn build(self) -> Result<Dialer> {
-        let token_provider: Arc<dyn TokenProvider> = match self.token_provider {
+        let mut token_provider: Arc<dyn TokenProvider> = match self.token_provider {
             Some(provider) => provider,
             None => {
                 #[cfg(feature = "gcp-adc")]
@@ -506,6 +542,30 @@ impl DialerBuilder {
                         "no TokenProvider supplied and the 'gcp-adc' feature is disabled"
                             .to_string(),
                     ));
+                }
+            }
+        };
+
+        if let Some(target_sa) = self.impersonate_service_account {
+            let mut imp = ImpersonatedTokenProvider::new(token_provider, target_sa)?;
+            if let Some(base_url) = self.iam_credentials_base_url {
+                imp = imp.with_base_url(base_url);
+            }
+            token_provider = Arc::new(imp);
+        }
+
+        let dns_resolver: Option<Arc<dyn DnsTxtResolver>> = match self.dns_resolver {
+            Some(custom) => Some(custom),
+            None => {
+                #[cfg(feature = "dns-resolution")]
+                {
+                    SystemDnsTxtResolver::new()
+                        .ok()
+                        .map(|r| Arc::new(r) as Arc<dyn DnsTxtResolver>)
+                }
+                #[cfg(not(feature = "dns-resolution"))]
+                {
+                    None
                 }
             }
         };
@@ -529,6 +589,7 @@ impl DialerBuilder {
             inner: Arc::new(DialerInner {
                 admin_api,
                 cache,
+                dns_resolver,
                 default_ip_types: self.ip_types,
                 default_auth_type: self.auth_type,
                 default_dial_timeout: self.dial_timeout,

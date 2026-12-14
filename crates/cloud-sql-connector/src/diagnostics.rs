@@ -125,8 +125,8 @@ pub async fn run_diagnostics(
     let mut database_version = None;
     let mut server_ca_mode = None;
 
-    // 1. Parse connection name
-    let parsed = match InstanceConnectionName::parse(raw_instance) {
+    // 1. Parse connection name (or resolve DNS TXT alias)
+    let parsed = match dialer.resolve_target(raw_instance).await {
         Ok(inst) => {
             checks.push(DiagnosticCheck {
                 id: "instance_name".to_string(),
