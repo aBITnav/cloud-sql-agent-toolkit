@@ -5,14 +5,18 @@ use std::time::Duration;
 
 use clap::{Parser, ValueEnum};
 use cloud_sql_connector::{
-    Dialer, IpType, RefreshStrategy, ReplicaRouter, SecretManagerClient, SECRET_MANAGER_SCHEME,
+    AlloyDbDialer, Dialer, IpType, RefreshStrategy, ReplicaRouter, SecretManagerClient,
+    SECRET_MANAGER_SCHEME,
 };
 use cloud_sql_guard::{
-    AgentContext, ApprovalQueue, AuditSink, FirewallPolicy, GcpCloudLoggingAuditSink, GuardConfig,
-    JsonlFileAuditSink, SafeMySqlExecutor, SafePgExecutor, SemanticLayer, SessionPolicy,
-    SqliteAgentMemoryStore,
+    AgentContext, ApprovalQueue, ApprovalWebhookConfig, AuditSink, FirewallPolicy,
+    GcpCloudLoggingAuditSink, GuardConfig, InMemoryAuditSink, JsonlFileAuditSink,
+    SafeMySqlExecutor, SafePgExecutor, SemanticLayer, SessionPolicy, SqliteAgentMemoryStore,
 };
-use cloud_sql_mcp::{CloudSqlToolbox, DataApiConfig, McpServer, OAuthProtectedResourceMetadata};
+use cloud_sql_mcp::{
+    CloudSqlToolbox, DataApiConfig, JwksDocument, McpServer, OAuthProtectedResourceMetadata,
+    OidcJwtVerifier, OidcVerifierConfig,
+};
 use tracing_subscriber::EnvFilter;
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -216,6 +220,67 @@ struct Cli {
     /// Optional GCP project ID attached to Cloud Logging trace correlation fields.
     #[arg(long, env = "GOOGLE_CLOUD_PROJECT")]
     gcp_project: Option<String>,
+
+    /// Optional Google Cloud AlloyDB instance URI
+    /// (`projects/{project}/locations/{region}/clusters/{cluster}/instances/{instance}`).
+    #[arg(long, env = "ALLOYDB_INSTANCE")]
+    alloydb_instance: Option<String>,
+
+    /// Connect to AlloyDB Managed Connection Pooling (port 6432 instead of direct port 5433).
+    #[arg(long, env = "ALLOYDB_MANAGED_POOL", default_value_t = false)]
+    alloydb_managed_pool: bool,
+
+    /// Maximum size of the engine-locked read-only `bb8` session pool (0 disables pooling).
+    #[arg(long, env = "CLOUDSQL_READONLY_POOL_SIZE", default_value_t = 0)]
+    readonly_pool_size: u32,
+
+    /// Durable file path persisting HITL write proposals across Cloud Run restarts (implies --enable-approvals).
+    #[arg(long, env = "CLOUDSQL_APPROVALS_FILE")]
+    approvals_file: Option<PathBuf>,
+
+    /// Webhook URL notified whenever an agent stages a write proposal via `propose_write`.
+    #[arg(long, env = "CLOUDSQL_APPROVAL_WEBHOOK_URL")]
+    approval_webhook_url: Option<String>,
+
+    /// Optional HMAC-SHA256 secret (or `sm://...` URI) signing `X-CloudSQL-Signature-256` on webhooks.
+    #[arg(long, env = "CLOUDSQL_APPROVAL_WEBHOOK_SECRET")]
+    approval_webhook_secret: Option<String>,
+
+    /// Serve the embedded zero-dependency HITL Approval & Firewall Audit Console at `GET /ui`.
+    #[arg(long, env = "CLOUDSQL_ENABLE_UI", default_value_t = false)]
+    enable_ui: bool,
+
+    /// Optional OIDC JWKS JSON file path for RS256 Bearer JWT verification.
+    #[arg(long, env = "MCP_OIDC_JWKS_FILE")]
+    oidc_jwks_file: Option<PathBuf>,
+
+    /// Optional live OIDC JWKS URL (e.g., https://www.googleapis.com/oauth2/v3/certs).
+    #[arg(long, env = "MCP_OIDC_JWKS_URL")]
+    oidc_jwks_url: Option<String>,
+
+    /// Optional HS256 shared secret (or `sm://...` URI) for JWT verification.
+    #[arg(long, env = "MCP_OIDC_HS256_SECRET")]
+    oidc_hs256_secret: Option<String>,
+
+    /// Expected JWT `aud` audience when OIDC verification is enabled.
+    #[arg(long, env = "MCP_OIDC_AUDIENCE")]
+    oidc_audience: Option<String>,
+
+    /// JWT claim name carrying the caller's tenant ID (default: `tenant_id`).
+    #[arg(long, env = "MCP_OIDC_TENANT_CLAIM", default_value = "tenant_id")]
+    oidc_tenant_claim: String,
+
+    /// SQL column dynamically bound to the verified JWT's tenant claim per request.
+    #[arg(long, env = "MCP_OIDC_TENANT_COLUMN")]
+    oidc_tenant_column: Option<String>,
+
+    /// Comma-separated verified emails allowed to approve/reject/execute HITL proposals (Separation of Duties).
+    #[arg(long, env = "MCP_APPROVER_EMAILS", value_delimiter = ',')]
+    approver_emails: Vec<String>,
+
+    /// Comma-separated JWT roles allowed to approve/reject/execute HITL proposals.
+    #[arg(long, env = "MCP_APPROVER_ROLES", value_delimiter = ',')]
+    approver_roles: Vec<String>,
 }
 
 #[tokio::main]
@@ -256,20 +321,54 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         other => other.clone(),
     };
+    let resolved_webhook_secret = match &cli.approval_webhook_secret {
+        Some(raw) if raw.trim().starts_with(SECRET_MANAGER_SCHEME) => {
+            Some(secret_client.resolve_maybe_secret(raw).await?)
+        }
+        other => other.clone(),
+    };
+    let resolved_oidc_hs256 = match &cli.oidc_hs256_secret {
+        Some(raw) if raw.trim().starts_with(SECRET_MANAGER_SCHEME) => {
+            Some(secret_client.resolve_maybe_secret(raw).await?)
+        }
+        other => other.clone(),
+    };
+
+    let ui_audit_ring = if cli.enable_ui {
+        Some(Arc::new(InMemoryAuditSink::new()))
+    } else {
+        None
+    };
 
     let audit_sink: Option<Arc<dyn AuditSink>> = match (cli.log_format, cli.audit_log) {
         (LogFormatArg::GcpJson, _) => {
             Some(Arc::new(GcpCloudLoggingAuditSink::stderr(cli.gcp_project)))
         }
         (LogFormatArg::Text, Some(log_path)) => Some(Arc::new(JsonlFileAuditSink::new(log_path))),
-        (LogFormatArg::Text, None) => None,
+        (LogFormatArg::Text, None) => ui_audit_ring
+            .as_ref()
+            .map(|r| Arc::clone(r) as Arc<dyn AuditSink>),
     };
 
-    let mut toolbox = match cli.instance {
+    let target_instance = cli.alloydb_instance.clone().or(cli.instance);
+    let alloydb_dialer = if cli.alloydb_instance.is_some() {
+        let mut ab = AlloyDbDialer::builder()
+            .with_token_provider(dialer.token_provider())
+            .with_ip_type(cli.ip.into())
+            .with_managed_connection_pool(cli.alloydb_managed_pool);
+        if let Some(sa) = &cli.impersonate_service_account {
+            ab = ab.with_impersonate_service_account(sa);
+        }
+        Some(ab.build().await?)
+    } else {
+        None
+    };
+
+    let mut toolbox = match target_instance {
         Some(instance) => {
             let user = cli
                 .user
-                .ok_or("--user (or CLOUDSQL_USER) is required when --instance is specified")?;
+                .ok_or("--user (or CLOUDSQL_USER) is required when --instance or --alloydb-instance is specified")?;
 
             let mut agent_ctx = AgentContext::new(&cli.agent_name);
             agent_ctx.framework = Some("cloud-sql-mcp".to_string());
@@ -303,23 +402,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 ..Default::default()
             };
 
-            let replica_router =
-                if !cli.replicas.is_empty() || cli.discover_replicas || cli.require_replica {
-                    let router = ReplicaRouter::new(dialer.clone(), &instance)
-                        .with_replicas(cli.replicas.clone())
-                        .with_require_replica(cli.require_replica);
-                    if cli.discover_replicas {
-                        let _ = router.discover_replicas().await;
-                    }
-                    Some(router)
-                } else {
-                    None
-                };
+            let replica_router = if alloydb_dialer.is_none()
+                && (!cli.replicas.is_empty() || cli.discover_replicas || cli.require_replica)
+            {
+                let router = ReplicaRouter::new(dialer.clone(), &instance)
+                    .with_replicas(cli.replicas.clone())
+                    .with_require_replica(cli.require_replica);
+                if cli.discover_replicas {
+                    let _ = router.discover_replicas().await;
+                }
+                Some(router)
+            } else {
+                None
+            };
 
             match cli.engine {
                 EngineArg::Postgres => {
                     let mut exec = SafePgExecutor::new(dialer, instance, user, cli.db)
                         .with_guard_config(guard_cfg);
+                    if let Some(alloy) = alloydb_dialer {
+                        exec = exec.with_alloydb_dialer(alloy);
+                    }
                     if let Some(pw) = resolved_password {
                         exec = exec.with_password(pw);
                     }
@@ -328,6 +431,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                     if let Some(sink) = audit_sink {
                         exec = exec.with_audit_sink(sink);
+                    }
+                    if cli.readonly_pool_size > 0 {
+                        exec = exec.with_readonly_pool(cli.readonly_pool_size);
                     }
                     CloudSqlToolbox::with_executor(exec)
                 }
@@ -352,8 +458,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         None => CloudSqlToolbox::dialer_only(dialer),
     };
 
-    if cli.enable_approvals {
-        toolbox = toolbox.with_approval_queue(ApprovalQueue::new());
+    if cli.enable_approvals || cli.approvals_file.is_some() {
+        let mut queue = match &cli.approvals_file {
+            Some(p) => ApprovalQueue::open_file(p)?,
+            None => ApprovalQueue::new(),
+        };
+        if let Some(url) = cli.approval_webhook_url {
+            queue = queue.with_webhook(ApprovalWebhookConfig {
+                url,
+                secret: resolved_webhook_secret,
+                timeout_secs: 10,
+            });
+        }
+        toolbox = toolbox.with_approval_queue(queue);
     }
     if let Some(sem_path) = cli.semantic_layer {
         let layer = SemanticLayer::from_file(sem_path)?;
@@ -371,6 +488,40 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut server = McpServer::new(toolbox);
     if let Some(token) = resolved_http_token {
         server = server.with_http_auth_token(token);
+    }
+    if cli.enable_ui {
+        server = server.with_ui_enabled(true);
+        if let Some(ring) = ui_audit_ring {
+            server = server.with_audit_viewer(ring);
+        }
+    }
+    if cli.oidc_jwks_file.is_some() || cli.oidc_jwks_url.is_some() || resolved_oidc_hs256.is_some()
+    {
+        let jwks = if let Some(path) = &cli.oidc_jwks_file {
+            OidcJwtVerifier::load_jwks_file(path)?
+        } else if let Some(url) = &cli.oidc_jwks_url {
+            OidcJwtVerifier::fetch_jwks_url(url)
+                .await
+                .map_err(std::io::Error::other)?
+        } else {
+            JwksDocument::default()
+        };
+        let issuers = if cli.oauth_issuers.is_empty() {
+            vec!["https://accounts.google.com".to_string()]
+        } else {
+            cli.oauth_issuers.clone()
+        };
+        server = server.with_oidc_verifier(OidcJwtVerifier::new(OidcVerifierConfig {
+            allowed_issuers: issuers,
+            expected_audience: cli.oidc_audience.clone(),
+            jwks,
+            hs256_secret: resolved_oidc_hs256,
+            tenant_claim: cli.oidc_tenant_claim.clone(),
+            tenant_column: cli.oidc_tenant_column.clone(),
+            approver_emails: cli.approver_emails.iter().cloned().collect(),
+            approver_roles: cli.approver_roles.iter().cloned().collect(),
+            clock_skew_secs: 60,
+        }));
     }
     if let Some(ep_path) = cli.endpoints_file {
         let data_cfg = DataApiConfig::from_file(ep_path)?;

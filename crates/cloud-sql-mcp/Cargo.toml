@@ -16,12 +16,18 @@ path = "src/main.rs"
 
 [dependencies]
 async-trait.workspace = true
+base64.workspace = true
+chrono.workspace = true
 clap.workspace = true
 cloud-sql-connector.workspace = true
 cloud-sql-guard.workspace = true
 cloud-sql-tokio-postgres.workspace = true
+hmac.workspace = true
+reqwest.workspace = true
+rsa.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
@@ -30,6 +36,7 @@ tracing-subscriber.workspace = true
 [dev-dependencies]
 cargo-cloud-sql = { path = "../cargo-cloud-sql" }
 chrono.workspace = true
+rand.workspace = true
 rcgen.workspace = true
 reqwest.workspace = true
 rustls.workspace = true

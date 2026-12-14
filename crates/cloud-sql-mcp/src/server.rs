@@ -25,10 +25,13 @@ use crate::data_api::{
     DataApiConfig, DataApiQueryRequest, EndpointCache,
 };
 use crate::metrics::McpMetrics;
+use crate::oidc::{AuthenticatedPrincipal, OidcJwtVerifier};
 use crate::protocol::{
     JsonRpcRequest, JsonRpcResponse, OAuthProtectedResourceMetadata, MCP_PROTOCOL_VERSION,
 };
 use crate::tools::CloudSqlToolbox;
+use crate::ui::render_console_html;
+use cloud_sql_guard::InMemoryAuditSink;
 
 /// Model Context Protocol server exposing [`CloudSqlToolbox`] over `stdio` or Streamable HTTP.
 #[derive(Clone, Debug)]
@@ -37,10 +40,13 @@ pub struct McpServer {
     version: String,
     toolbox: Arc<CloudSqlToolbox>,
     http_auth_token: Option<Arc<String>>,
+    oidc_verifier: Option<OidcJwtVerifier>,
     data_api: Arc<DataApiConfig>,
     endpoint_cache: EndpointCache,
     oauth_metadata: Option<Arc<OAuthProtectedResourceMetadata>>,
     metrics: McpMetrics,
+    ui_enabled: bool,
+    audit_viewer: Option<Arc<InMemoryAuditSink>>,
 }
 
 impl McpServer {
@@ -51,11 +57,33 @@ impl McpServer {
             version: env!("CARGO_PKG_VERSION").to_string(),
             toolbox: Arc::new(toolbox),
             http_auth_token: None,
+            oidc_verifier: None,
             data_api: Arc::new(DataApiConfig::default()),
             endpoint_cache: EndpointCache::new(),
             oauth_metadata: None,
             metrics: McpMetrics::new(),
+            ui_enabled: false,
+            audit_viewer: None,
         }
+    }
+
+    /// Enable cryptographic OIDC / JWT Bearer verification (`RS256` JWKS or `HS256`) with
+    /// per-request dynamic tenant scoping and HITL Separation of Duties RBAC.
+    pub fn with_oidc_verifier(mut self, verifier: OidcJwtVerifier) -> Self {
+        self.oidc_verifier = Some(verifier);
+        self
+    }
+
+    /// Enable the embedded zero-dependency HITL Approval & Firewall Audit Console at `GET /ui`.
+    pub fn with_ui_enabled(mut self, enabled: bool) -> Self {
+        self.ui_enabled = enabled;
+        self
+    }
+
+    /// Expose recorded AI Database Firewall audit events on `GET /v1/audit` (and in `GET /ui`).
+    pub fn with_audit_viewer(mut self, sink: Arc<InMemoryAuditSink>) -> Self {
+        self.audit_viewer = Some(sink);
+        self
     }
 
     /// Enable the Stateless Serverless HTTP Data API (`POST /v1/query`, `POST /v1/batch`,
@@ -95,6 +123,16 @@ impl McpServer {
     /// Process a single JSON-RPC 2.0 request frame.
     /// Returns `None` for JSON-RPC notifications (frames without an `id`).
     pub async fn handle_request(&self, req: JsonRpcRequest) -> Option<JsonRpcResponse> {
+        self.handle_request_with_toolbox(req, &self.toolbox).await
+    }
+
+    /// Process a single JSON-RPC 2.0 request frame against a request-scoped [`CloudSqlToolbox`]
+    /// (e.g., dynamically narrowed to a verified OIDC JWT caller's `tenant_id`).
+    pub async fn handle_request_with_toolbox(
+        &self,
+        req: JsonRpcRequest,
+        toolbox: &CloudSqlToolbox,
+    ) -> Option<JsonRpcResponse> {
         let id = req.id?;
         self.metrics.inc_mcp_request();
 
@@ -121,12 +159,12 @@ impl McpServer {
                         "name": self.name,
                         "version": self.version
                     },
-                    "instructions": "Use MCP resources (cloudsql://schema, cloudsql://table/{schema}/{table}) or list_tables/describe_table for progressive schema discovery. Use explain_query, query_readonly, vector_search, lint_migration, or diagnose_performance for safe, firewalled Google Cloud SQL access."
+                    "instructions": "Use MCP resources (cloudsql://schema, cloudsql://table/{schema}/{table}, cloudsql://semantic/catalog) or list_tables/describe_table for progressive schema discovery. Use explain_query, compare_plans, query_readonly, query_metric, vector_search, lint_migration, or diagnose_performance for safe, firewalled Google Cloud SQL access."
                 }),
             )),
             "ping" => Some(JsonRpcResponse::ok(id, json!({}))),
             "tools/list" => {
-                let tools = self.toolbox.tool_definitions();
+                let tools = toolbox.tool_definitions();
                 Some(JsonRpcResponse::ok(id, json!({ "tools": tools })))
             }
             "tools/call" => {
@@ -144,7 +182,7 @@ impl McpServer {
                     .get("arguments")
                     .cloned()
                     .unwrap_or_else(|| json!({}));
-                let call_result = self.toolbox.call_tool(tool_name, &args).await;
+                let call_result = toolbox.call_tool(tool_name, &args).await;
                 self.metrics
                     .record_tool_call(call_result.is_error, started.elapsed().as_millis() as u64);
                 if let Some(crate::protocol::McpContent::Text { text }) =
@@ -175,11 +213,11 @@ impl McpServer {
                 Some(JsonRpcResponse::ok(id, value))
             }
             "resources/list" => {
-                let resources = self.toolbox.list_resources();
+                let resources = toolbox.list_resources();
                 Some(JsonRpcResponse::ok(id, json!({ "resources": resources })))
             }
             "resources/templates/list" => {
-                let templates = self.toolbox.list_resource_templates();
+                let templates = toolbox.list_resource_templates();
                 Some(JsonRpcResponse::ok(
                     id,
                     json!({ "resourceTemplates": templates }),
@@ -196,13 +234,13 @@ impl McpServer {
                         None,
                     ));
                 };
-                match self.toolbox.read_resource(uri).await {
+                match toolbox.read_resource(uri).await {
                     Ok(content) => Some(JsonRpcResponse::ok(id, json!({ "contents": [content] }))),
                     Err(err) => Some(JsonRpcResponse::err(id, -32602, err, None)),
                 }
             }
             "prompts/list" => {
-                let prompts = self.toolbox.list_prompts();
+                let prompts = toolbox.list_prompts();
                 Some(JsonRpcResponse::ok(id, json!({ "prompts": prompts })))
             }
             "prompts/get" => {
@@ -220,7 +258,7 @@ impl McpServer {
                     .get("arguments")
                     .cloned()
                     .unwrap_or_else(|| json!({}));
-                match self.toolbox.get_prompt(name, &args) {
+                match toolbox.get_prompt(name, &args) {
                     Ok((description, messages)) => Some(JsonRpcResponse::ok(
                         id,
                         json!({
@@ -331,17 +369,48 @@ impl McpServer {
         }
     }
 
-    fn verify_bearer(&self, auth_header: Option<&str>) -> bool {
-        let Some(expected) = &self.http_auth_token else {
-            return true;
-        };
-        let Some(header) = auth_header else {
-            return false;
-        };
-        let Some(provided) = header.strip_prefix("Bearer ") else {
-            return false;
-        };
-        constant_time_eq(provided.as_bytes(), expected.as_bytes())
+    fn authenticate(
+        &self,
+        auth_header: Option<&str>,
+    ) -> std::result::Result<Option<AuthenticatedPrincipal>, String> {
+        if let Some(verifier) = &self.oidc_verifier {
+            let Some(header) = auth_header else {
+                return Err("unauthorized: missing Authorization Bearer JWT".to_string());
+            };
+            let Some(token) = header.strip_prefix("Bearer ") else {
+                return Err("unauthorized: expected Bearer JWT token".to_string());
+            };
+            let principal = verifier.verify_token(token)?;
+            return Ok(Some(principal));
+        }
+
+        if let Some(expected) = &self.http_auth_token {
+            let Some(header) = auth_header else {
+                return Err("unauthorized: invalid or missing Bearer token".to_string());
+            };
+            let Some(provided) = header.strip_prefix("Bearer ") else {
+                return Err("unauthorized: invalid or missing Bearer token".to_string());
+            };
+            if !constant_time_eq(provided.as_bytes(), expected.as_bytes()) {
+                return Err("unauthorized: invalid or missing Bearer token".to_string());
+            }
+        }
+        Ok(None)
+    }
+
+    fn toolbox_for_principal(&self, principal: Option<&AuthenticatedPrincipal>) -> CloudSqlToolbox {
+        if let (Some(p), Some(verifier)) = (principal, &self.oidc_verifier) {
+            if let (Some(col), Some(tenant_val)) =
+                (verifier.tenant_column(), p.tenant_id.as_deref())
+            {
+                return self.toolbox.scoped_to_tenant(
+                    col,
+                    tenant_val,
+                    Some(p.identity_label().to_string()),
+                );
+            }
+        }
+        (*self.toolbox).clone()
     }
 }
 
@@ -438,9 +507,21 @@ async fn handle_http_conn(
                 "approvals_enabled": server.toolbox.approval_queue().is_some(),
                 "semantic_layer_enabled": server.toolbox.semantic_layer().is_some(),
                 "memory_enabled": server.toolbox.memory_store().is_some(),
+                "oidc_enabled": server.oidc_verifier.is_some(),
+                "ui_enabled": server.ui_enabled,
             }))
             .unwrap_or_default()
             .as_slice(),
+        )
+        .await;
+    }
+
+    if method == "GET" && (path == "/ui" || path == "/ui/") && server.ui_enabled {
+        return write_http_with_content_type(
+            stream,
+            200,
+            "text/html; charset=utf-8",
+            render_console_html().as_bytes(),
         )
         .await;
     }
@@ -469,49 +550,68 @@ async fn handle_http_conn(
         .await;
     }
 
-    // Human-in-the-Loop (HITL) Write Approval Queue routes (same constant-time Bearer auth)
+    // Live AI Firewall Audit stream endpoint (`GET /v1/audit`)
+    if method == "GET" && path == "/v1/audit" {
+        if let Err(msg) = server.authenticate(headers.get("authorization").map(String::as_str)) {
+            server.metrics.inc_auth_failure();
+            let bytes = serde_json::to_vec(&json!({ "error": msg })).unwrap_or_default();
+            return write_http(stream, 401, &bytes).await;
+        }
+        let events = server
+            .audit_viewer
+            .as_ref()
+            .map(|s| s.events())
+            .unwrap_or_default();
+        let bytes = serde_json::to_vec(&json!({ "events": events })).unwrap_or_default();
+        return write_http(stream, 200, &bytes).await;
+    }
+
+    // Human-in-the-Loop (HITL) Write Approval Queue routes (Bearer or OIDC RBAC Separation of Duties)
     if server.toolbox.approval_queue().is_some()
         && (path == "/v1/approvals" || path.starts_with("/v1/approvals/"))
     {
-        if !server.verify_bearer(headers.get("authorization").map(String::as_str)) {
-            server.metrics.inc_auth_failure();
-            return write_http(
-                stream,
-                401,
-                br#"{"error":"unauthorized: invalid or missing Bearer token"}"#,
-            )
+        let principal = match server.authenticate(headers.get("authorization").map(String::as_str))
+        {
+            Ok(p) => p,
+            Err(msg) => {
+                server.metrics.inc_auth_failure();
+                let bytes = serde_json::to_vec(&json!({ "error": msg })).unwrap_or_default();
+                return write_http(stream, 401, &bytes).await;
+            }
+        };
+        return handle_approvals_route(stream, server, principal.as_ref(), method, path, &body)
             .await;
-        }
-        return handle_approvals_route(stream, server, method, path, &body).await;
     }
 
-    // Stateless Serverless HTTP Data API routes (same constant-time Bearer auth)
+    // Stateless Serverless HTTP Data API routes (same Bearer / OIDC JWT auth + dynamic tenant scope)
     if server.data_api.enabled && path.starts_with("/v1/") {
-        if !server.verify_bearer(headers.get("authorization").map(String::as_str)) {
-            server.metrics.inc_auth_failure();
-            return write_http(
-                stream,
-                401,
-                br#"{"error":"unauthorized: invalid or missing Bearer token"}"#,
-            )
-            .await;
-        }
-        return handle_data_api_route(stream, server, method, path, &body).await;
+        let principal = match server.authenticate(headers.get("authorization").map(String::as_str))
+        {
+            Ok(p) => p,
+            Err(msg) => {
+                server.metrics.inc_auth_failure();
+                let bytes = serde_json::to_vec(&json!({ "error": msg })).unwrap_or_default();
+                return write_http(stream, 401, &bytes).await;
+            }
+        };
+        let scoped_tb = server.toolbox_for_principal(principal.as_ref());
+        return handle_data_api_route(stream, server, &scoped_tb, method, path, &body).await;
     }
 
     if method == "POST" && (path == "/mcp" || path == "/") {
-        if !server.verify_bearer(headers.get("authorization").map(String::as_str)) {
-            server.metrics.inc_auth_failure();
-            return write_http(
-                stream,
-                401,
-                br#"{"error":"unauthorized: invalid or missing Bearer token"}"#,
-            )
-            .await;
-        }
+        let principal = match server.authenticate(headers.get("authorization").map(String::as_str))
+        {
+            Ok(p) => p,
+            Err(msg) => {
+                server.metrics.inc_auth_failure();
+                let bytes = serde_json::to_vec(&json!({ "error": msg })).unwrap_or_default();
+                return write_http(stream, 401, &bytes).await;
+            }
+        };
+        let scoped_tb = server.toolbox_for_principal(principal.as_ref());
 
         match serde_json::from_slice::<JsonRpcRequest>(&body) {
-            Ok(req) => match server.handle_request(req).await {
+            Ok(req) => match server.handle_request_with_toolbox(req, &scoped_tb).await {
                 Some(resp) => {
                     let bytes = serde_json::to_vec(&resp).unwrap_or_default();
                     return write_http(stream, 200, &bytes).await;
@@ -545,6 +645,7 @@ async fn handle_http_conn(
 async fn handle_data_api_route(
     stream: &mut tokio::net::TcpStream,
     server: &McpServer,
+    toolbox: &CloudSqlToolbox,
     method: &str,
     path: &str,
     body: &[u8],
@@ -580,7 +681,7 @@ async fn handle_data_api_route(
                 return write_http(stream, 400, &bytes).await;
             }
         };
-        return match server.toolbox.execute_readonly_sql(&bound_sql).await {
+        return match toolbox.execute_readonly_sql(&bound_sql).await {
             Ok(res) => {
                 server
                     .metrics
@@ -626,7 +727,7 @@ async fn handle_data_api_route(
                     continue;
                 }
             };
-            match server.toolbox.execute_readonly_sql(&bound_sql).await {
+            match toolbox.execute_readonly_sql(&bound_sql).await {
                 Ok(res) => results.push(json!({ "ok": true, "result": res })),
                 Err(err) => {
                     let (_, payload) = guard_err_http(err);
@@ -686,7 +787,7 @@ async fn handle_data_api_route(
             }
             server.metrics.record_endpoint_cache(false);
 
-            return match server.toolbox.execute_readonly_sql(&bound_sql).await {
+            return match toolbox.execute_readonly_sql(&bound_sql).await {
                 Ok(res) => {
                     let res_val = serde_json::to_value(&res).unwrap_or(Value::Null);
                     server
@@ -720,6 +821,7 @@ async fn handle_data_api_route(
 async fn handle_approvals_route(
     stream: &mut tokio::net::TcpStream,
     server: &McpServer,
+    principal: Option<&AuthenticatedPrincipal>,
     method: &str,
     path: &str,
     body: &[u8],
@@ -751,6 +853,23 @@ async fn handle_approvals_route(
         }
 
         if method == "POST" {
+            // Separation of Duties: when OIDC RBAC is configured, only verified human approvers
+            // may approve, reject, or execute write proposals (agents cannot self-approve!).
+            if let Some(p) = principal {
+                if !p.is_approver {
+                    server.metrics.inc_firewall_denial();
+                    let bytes = serde_json::to_vec(&json!({
+                        "error_code": "SEPARATION_OF_DUTIES_VIOLATION",
+                        "message": format!(
+                            "principal '{}' is not authorized to approve, reject, or execute HITL write proposals",
+                            p.identity_label()
+                        )
+                    }))
+                    .unwrap_or_default();
+                    return write_http(stream, 403, &bytes).await;
+                }
+            }
+
             let payload: Value = if body.is_empty() {
                 json!({})
             } else {
@@ -769,9 +888,9 @@ async fn handle_approvals_route(
             if let Some((id, action)) = rest.split_once('/') {
                 match action {
                     "approve" => {
-                        let approver = payload
-                            .get("approver")
-                            .and_then(Value::as_str)
+                        let approver = principal
+                            .map(|p| p.identity_label())
+                            .or_else(|| payload.get("approver").and_then(Value::as_str))
                             .unwrap_or("");
                         let expected_sha = payload.get("sql_sha256").and_then(Value::as_str);
                         return match queue.approve(id, approver, expected_sha) {
@@ -787,10 +906,14 @@ async fn handle_approvals_route(
                         };
                     }
                     "reject" => {
-                        let reviewer = payload
-                            .get("reviewer")
-                            .or_else(|| payload.get("approver"))
-                            .and_then(Value::as_str)
+                        let reviewer = principal
+                            .map(|p| p.identity_label())
+                            .or_else(|| {
+                                payload
+                                    .get("reviewer")
+                                    .or_else(|| payload.get("approver"))
+                                    .and_then(Value::as_str)
+                            })
                             .unwrap_or("reviewer");
                         let reason = payload
                             .get("reason")

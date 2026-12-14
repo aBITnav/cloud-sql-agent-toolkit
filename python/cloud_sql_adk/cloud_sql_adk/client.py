@@ -138,6 +138,10 @@ class CloudSqlMcpClient:
     async def healthz(self) -> dict[str, Any]:
         return await self.request("GET", "/healthz")
 
+    async def get_audit_events(self) -> list[dict[str, Any]]:
+        resp = await self.request("GET", "/v1/audit")
+        return list(resp.get("events", [])) if isinstance(resp, dict) else []
+
     async def data_api_query(
         self, sql: str, params: list[Any] | None = None
     ) -> dict[str, Any]:

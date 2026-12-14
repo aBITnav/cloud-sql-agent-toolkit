@@ -2,7 +2,27 @@
 
 All notable changes to `cloud-sql-rust-connector` are documented in this file.
 
-## [Unreleased] — GCP & Agentic Platform Suite (HITL Approvals, Semantic Layer, Agent Memory, WIF/IAM/Drift/BQ Ops, Sandboxes, Cloud Logging & Secret Manager)
+## [Unreleased] — Durable HITL Approvals & Signed Webhooks, OIDC/JWT RBAC Separation of Duties, Embedded HITL Console, Pooled Sessions & AlloyDB Wiring, Python ADK OIDC & Local Mode, and Query Plan Diff
+
+### Added
+- **Durable HITL Approvals & HMAC-SHA256 Signed Webhooks (`cloud-sql-guard::approval`, `cloud-sql-mcp`)**:
+  - Added atomic write-through file persistence (`ApprovalQueue::open_file`, `--approvals-file`) surviving Cloud Run scale-to-zero restarts plus `postgres_approvals_ddl()` for multi-replica Cloud SQL / AlloyDB PostgreSQL deployments.
+  - Added HMAC-SHA256 signed webhook delivery (`ApprovalWebhookConfig`, `compute_webhook_signature_hex`, `dispatch_approval_webhook`, `--approval-webhook-url`, `--approval-webhook-secret`) pushing Slack/Google Chat/PagerDuty review cards on `propose_write`.
+- **Cryptographic OIDC/JWT Verification, Per-Request Dynamic Tenant Scoping & Separation of Duties (`cloud-sql-mcp::oidc`)**:
+  - Added `OidcJwtVerifier` (`RS256` JWKS + `HS256`, `iss`/`aud`/`exp` validation, `--oidc-jwks-file`, `--oidc-jwks-url`, `--oidc-hs256-secret`, `--oidc-audience`, `--oidc-tenant-column`, `--approver-emails`, `--approver-roles`).
+  - Automatically binds `WHERE <tenant_col> = '<jwt.tenant_id>'` dynamically per HTTP request and enforces Separation of Duties (`403 SEPARATION_OF_DUTIES_VIOLATION`) so AI agent tokens can propose writes but only verified human approvers can approve/reject/execute.
+- **Embedded Zero-Dependency HITL Approval & Firewall Audit Console (`cloud-sql-mcp::ui`)**:
+  - Added self-contained `GET /ui` console (`--enable-ui`) and authenticated `GET /v1/audit` live AI Firewall audit stream endpoint inside the ~15 MB distroless binary.
+- **`bb8` Pooled Engine-Locked Read-Only Sessions & First-Class AlloyDB Wiring (`cloud-sql-guard`, `cloud-sql-mcp`, `cloud-sql-adk`)**:
+  - Added `SafePgExecutor::with_readonly_pool(max_size)` (`--readonly-pool-size`, `.readonly_pool_size(...)`) reusing warm `cloudsql_session_read_only=locked` sessions across bursty agent calls.
+  - Wired `AlloyDbDialer` (`SafePgExecutor::with_alloydb_dialer`, `--alloydb-instance`, `--alloydb-managed-pool`, `CloudSqlAdkToolsetBuilder::alloydb_dialer`) so the full AI Firewall, Semantic Layer, HITL Queue, and ADK Toolsets protect Google Cloud AlloyDB instances.
+- **Python ADK Auto-OIDC & Zero-Server In-Process Mode (`python/cloud_sql_adk`)**:
+  - Added zero-dependency `google_oidc_token_provider(audience)` (cached GCP Metadata Server OIDC ID tokens for Cloud Run / Vertex AI Agent Engine) and `InProcessSqliteToolset` (zero-server, zero-CLI in-process SQLite ADK `BaseToolset` with PII masking & SHA-256 HITL approvals).
+- **Quantitative Query Plan Diff (`cloud-sql-guard::explain`, `cloud-sql-mcp`, `cargo-cloud-sql`)**:
+  - Added `compare_explain_verdicts`, `PlanDiffReport`, `SafePgExecutor::compare_plans`, MCP/ADK `compare_plans` tool, and `cargo cloud-sql explain-diff --before ... --after ... --fail-on-regression`.
+- **Dockerfile Hygiene:** Added `crates/cloud-sql-adk/Cargo.toml` to the manifest pre-copy layer in `Dockerfile`.
+
+## [0.6.0] — GCP & Agentic Platform Suite (HITL Approvals, Semantic Layer, Agent Memory, WIF/IAM/Drift/BQ Ops, Sandboxes, Cloud Logging & Secret Manager)
 
 ### Added
 - **Human-in-the-Loop (HITL) Write Approval Queue (`cloud-sql-guard::approval`, `cloud-sql-mcp`)**:

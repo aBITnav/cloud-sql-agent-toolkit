@@ -7,15 +7,21 @@
 
 pub mod data_api;
 pub mod metrics;
+pub mod oidc;
 pub mod protocol;
 pub mod server;
 pub mod tools;
+pub mod ui;
 
 pub use data_api::{
     bind_named_params, bind_positional_params, DataApiBatchRequest, DataApiConfig,
     DataApiQueryRequest, EndpointCache, NamedEndpoint,
 };
 pub use metrics::McpMetrics;
+pub use oidc::{
+    rsa_public_key_to_jwk, sign_hs256_jwt, AuthenticatedPrincipal, JwkRsaKey, JwksDocument,
+    OidcJwtVerifier, OidcVerifierConfig,
+};
 pub use protocol::{
     JsonRpcError, JsonRpcRequest, JsonRpcResponse, McpCallResult, McpContent, McpPrompt,
     McpPromptArgument, McpPromptMessage, McpResource, McpResourceContent, McpResourceTemplate,
@@ -23,3 +29,4 @@ pub use protocol::{
 };
 pub use server::McpServer;
 pub use tools::CloudSqlToolbox;
+pub use ui::render_console_html;

@@ -43,7 +43,9 @@ pub use agent_memory::{
     PutMemoryInput, WorkflowCheckpoint,
 };
 pub use approval::{
-    sql_sha256_hex, ApprovalQueue, ProposalStatus, ProposeWriteInput, WriteProposal,
+    build_approval_webhook_payload, compute_webhook_signature_hex, dispatch_approval_webhook,
+    postgres_approvals_ddl, sql_sha256_hex, ApprovalQueue, ApprovalWebhookConfig, ProposalStatus,
+    ProposeWriteInput, WriteProposal,
 };
 pub use ast::{classify_sql, validate_readonly_sql, SqlClassification};
 pub use budget::{detect_pgvector_dimensions, format_columnar_result, ColumnarResult, PiiRedactor};
@@ -52,7 +54,10 @@ pub use executor::{
     ColumnInfo, DryRunResult, GuardedQueryResult, IndexInfo, SafePgExecutor, TableSchema,
     TableSummary,
 };
-pub use explain::{evaluate_explain_json, ExplainVerdict, SeqScanFinding};
+pub use explain::{
+    compare_explain_verdicts, evaluate_explain_json, format_plan_diff_human, ExplainVerdict,
+    PlanDiffReport, SeqScanFinding,
+};
 pub use firewall::{
     validate_firewall_sql, AgentQuotaTracker, AuditDecision, AuditEvent, AuditSink, FirewallPolicy,
     InMemoryAuditSink, InjectionFinding, JsonlFileAuditSink, PromptInjectionScanner, TableRef,
