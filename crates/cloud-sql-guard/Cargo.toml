@@ -1,0 +1,30 @@
+[package]
+name = "cloud-sql-guard"
+description = "Agent-safe SQL execution guardrails for Google Cloud SQL: engine-locked read-only sessions, AST validation, EXPLAIN cost gates, token budgeting, PII redaction, and W3C sqlcommenter attribution"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+cloud-sql-connector.workspace = true
+cloud-sql-tokio-postgres.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sqlparser.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-postgres.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+chrono.workspace = true
+rcgen.workspace = true
+rustls.workspace = true
+rustls-pemfile.workspace = true
+rustls-pki-types.workspace = true
+tokio-rustls.workspace = true

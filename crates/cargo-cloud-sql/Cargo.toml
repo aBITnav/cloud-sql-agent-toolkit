@@ -1,0 +1,31 @@
+[package]
+name = "cargo-cloud-sql"
+description = "Zero-proxy Cargo subcommand for Google Cloud SQL: sqlx prepare, backup-verified migrations, structured doctor diagnostics, and ephemeral mTLS+IAM tunnels"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[[bin]]
+name = "cargo-cloud-sql"
+path = "src/main.rs"
+
+[dependencies]
+chrono.workspace = true
+clap.workspace = true
+cloud-sql-connector.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+rcgen.workspace = true
+rustls.workspace = true
+rustls-pemfile.workspace = true
+rustls-pki-types.workspace = true
+tokio-rustls.workspace = true

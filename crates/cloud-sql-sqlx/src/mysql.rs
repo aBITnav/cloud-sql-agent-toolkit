@@ -2,6 +2,7 @@
 
 use std::net::SocketAddr;
 use std::ops::Deref;
+use std::time::Duration;
 
 use cloud_sql_connector::{
     format_mysql_iam_user, AuthType, DialOptions, Dialer, IpType, LocalProxy,
@@ -50,6 +51,31 @@ impl CloudSqlMySqlPool {
     pub async fn close(mut self) {
         self.pool.close().await;
         self.proxy.shutdown();
+    }
+
+    /// Wait for `SIGTERM` (Unix / Cloud Run scale-down) or `Ctrl-C`, then gracefully drain the
+    /// SQLx MySQL pool and shut down the in-process loopback bridge.
+    pub async fn close_on_sigterm(self) {
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{signal, SignalKind};
+            match signal(SignalKind::terminate()) {
+                Ok(mut sigterm) => {
+                    tokio::select! {
+                        _ = sigterm.recv() => {}
+                        _ = tokio::signal::ctrl_c() => {}
+                    }
+                }
+                Err(_) => {
+                    let _ = tokio::signal::ctrl_c().await;
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = tokio::signal::ctrl_c().await;
+        }
+        self.close().await;
     }
 }
 
@@ -123,6 +149,19 @@ impl CloudSqlMySqlPoolBuilder {
     /// Override the network IP type (`Public`, `Private`, `Psc`) for this pool.
     pub fn ip_type(mut self, ip_type: IpType) -> Self {
         self.dial_options = self.dial_options.with_ip_type(ip_type);
+        self
+    }
+
+    /// Apply opinionated Cloud Run / serverless pool settings (`min_connections(0)`,
+    /// `max_lifetime(50 min)` below IAM token expiry, `idle_timeout(5 min)`, `acquire_timeout(10s)`).
+    pub fn cloud_run_defaults(mut self) -> Self {
+        self.pool_options = self
+            .pool_options
+            .min_connections(0)
+            .max_connections(5)
+            .max_lifetime(Duration::from_secs(50 * 60))
+            .idle_timeout(Duration::from_secs(5 * 60))
+            .acquire_timeout(Duration::from_secs(10));
         self
     }
 

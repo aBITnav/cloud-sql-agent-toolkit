@@ -2,6 +2,7 @@
 
 use std::net::SocketAddr;
 use std::ops::Deref;
+use std::time::Duration;
 
 use cloud_sql_connector::{
     format_postgres_iam_user, AuthType, DialOptions, Dialer, IpType, LocalProxy,
@@ -49,6 +50,31 @@ impl CloudSqlPgPool {
     pub async fn close(mut self) {
         self.pool.close().await;
         self.proxy.shutdown();
+    }
+
+    /// Wait for `SIGTERM` (Unix / Cloud Run scale-down) or `Ctrl-C`, then gracefully drain the
+    /// SQLx connection pool and shut down the in-process loopback bridge.
+    pub async fn close_on_sigterm(self) {
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{signal, SignalKind};
+            match signal(SignalKind::terminate()) {
+                Ok(mut sigterm) => {
+                    tokio::select! {
+                        _ = sigterm.recv() => {}
+                        _ = tokio::signal::ctrl_c() => {}
+                    }
+                }
+                Err(_) => {
+                    let _ = tokio::signal::ctrl_c().await;
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = tokio::signal::ctrl_c().await;
+        }
+        self.close().await;
     }
 }
 
@@ -123,6 +149,37 @@ impl CloudSqlPgPoolBuilder {
     pub fn ip_type(mut self, ip_type: IpType) -> Self {
         self.dial_options = self.dial_options.with_ip_type(ip_type);
         self
+    }
+
+    /// Apply opinionated Cloud Run / serverless pool settings:
+    /// - `min_connections(0)` so cold-start startup probes never block on DB connections
+    /// - `max_lifetime(50 min)` so pooled connections rotate before the 60-min IAM token expiry
+    ///   (prevents intermittent `SQLSTATE 08P01` IAM/Managed Connection Pooling desync)
+    /// - `idle_timeout(5 min)` & `acquire_timeout(10s)`
+    pub fn cloud_run_defaults(mut self) -> Self {
+        self.pool_options = self
+            .pool_options
+            .min_connections(0)
+            .max_connections(5)
+            .max_lifetime(Duration::from_secs(50 * 60))
+            .idle_timeout(Duration::from_secs(5 * 60))
+            .acquire_timeout(Duration::from_secs(10));
+        self
+    }
+
+    /// Lock every PostgreSQL session in this pool to Cloud SQL's irreversible engine-level
+    /// read-only mode (`cloudsql_session_read_only=locked`) with defensive statement & lock
+    /// timeouts. Ideal for AI agents and MCP servers.
+    pub fn readonly_locked(self, statement_timeout: Duration, lock_timeout: Duration) -> Self {
+        let stmt_ms = statement_timeout.as_millis().to_string();
+        let lock_ms = lock_timeout.as_millis().to_string();
+        self.map_connect_options(move |opts| {
+            opts.options([
+                ("cloudsql_session_read_only", "locked".to_string()),
+                ("statement_timeout", stmt_ms),
+                ("lock_timeout", lock_ms),
+            ])
+        })
     }
 
     /// Customize `sqlx::postgres::PgPoolOptions` (max connections, acquire timeout, etc.).

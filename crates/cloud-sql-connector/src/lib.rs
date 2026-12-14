@@ -39,13 +39,14 @@ pub mod auth;
 pub mod cache;
 pub mod config;
 pub mod crypto;
+pub mod diagnostics;
 pub mod dialer;
 pub mod error;
 pub mod instance;
 pub mod proxy;
 pub mod tls;
 
-pub use admin_api::ServerCaMode;
+pub use admin_api::{BackupConfiguration, BackupRun, DatabaseFlag, InstanceResource, ServerCaMode};
 #[cfg(feature = "gcp-adc")]
 pub use auth::GcpAdcTokenProvider;
 pub use auth::{AccessToken, StaticTokenProvider, TokenProvider};
@@ -54,7 +55,10 @@ pub use config::{
     DEFAULT_ADMIN_API_BASE_URL, DEFAULT_DIAL_TIMEOUT, DEFAULT_KEEPALIVE, DEFAULT_REFRESH_BUFFER,
     SQL_ADMIN_SCOPE, SQL_LOGIN_SCOPE,
 };
+pub use diagnostics::{
+    BackupSafetyReport, CheckStatus, DiagOptions, DiagnosticCheck, DiagnosticsReport,
+};
 pub use dialer::{CloudSqlStream, Dialer, DialerBuilder};
-pub use error::{Error, Result};
+pub use error::{Error, ErrorCode, Remediation, Result, StructuredError};
 pub use instance::{format_mysql_iam_user, format_postgres_iam_user, InstanceConnectionName};
 pub use proxy::LocalProxy;
