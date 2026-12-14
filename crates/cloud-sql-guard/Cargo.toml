@@ -16,11 +16,14 @@ mysql = ["dep:cloud-sql-sqlx", "dep:sqlx", "sqlx/mysql"]
 sqlite-memory = ["dep:sqlx", "sqlx/sqlite"]
 
 [dependencies]
+bb8.workspace = true
 chrono.workspace = true
 cloud-sql-connector.workspace = true
 cloud-sql-sqlx = { workspace = true, optional = true, default-features = false, features = ["mysql"] }
 cloud-sql-tokio-postgres.workspace = true
+hmac.workspace = true
 regex.workspace = true
+reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

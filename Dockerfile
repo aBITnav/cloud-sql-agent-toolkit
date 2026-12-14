@@ -23,6 +23,7 @@ COPY crates/cloud-sql-sqlx/Cargo.toml crates/cloud-sql-sqlx/Cargo.toml
 COPY crates/cloud-sql-sea-orm/Cargo.toml crates/cloud-sql-sea-orm/Cargo.toml
 COPY crates/cloud-sql-guard/Cargo.toml crates/cloud-sql-guard/Cargo.toml
 COPY crates/cloud-sql-mcp/Cargo.toml crates/cloud-sql-mcp/Cargo.toml
+COPY crates/cloud-sql-adk/Cargo.toml crates/cloud-sql-adk/Cargo.toml
 COPY crates/cargo-cloud-sql/Cargo.toml crates/cargo-cloud-sql/Cargo.toml
 
 COPY crates crates

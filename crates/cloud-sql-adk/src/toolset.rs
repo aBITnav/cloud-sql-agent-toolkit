@@ -9,7 +9,8 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use cloud_sql_connector::{
-    Dialer, IpType, RefreshStrategy, ReplicaRouter, SecretManagerClient, SECRET_MANAGER_SCHEME,
+    AlloyDbDialer, Dialer, IpType, RefreshStrategy, ReplicaRouter, SecretManagerClient,
+    SECRET_MANAGER_SCHEME,
 };
 use cloud_sql_guard::{
     AgentContext, ApprovalQueue, AuditSink, FirewallPolicy, GcpCloudLoggingAuditSink, GuardConfig,
@@ -413,7 +414,9 @@ fn is_canonical_read_only(name: &str) -> bool {
 pub struct CloudSqlAdkToolsetBuilder {
     name: Option<String>,
     dialer: Option<Dialer>,
+    alloydb_dialer: Option<AlloyDbDialer>,
     instance: Option<String>,
+    readonly_pool_size: u32,
     engine: AdkEngine,
     user: Option<String>,
     password: Option<String>,
@@ -448,6 +451,20 @@ impl CloudSqlAdkToolsetBuilder {
     /// Supply a pre-configured [`Dialer`] (ideal for sharing pools or using offline emulators).
     pub fn dialer(mut self, dialer: Dialer) -> Self {
         self.dialer = Some(dialer);
+        self
+    }
+
+    /// Route mTLS 1.3 PostgreSQL queries through an [`AlloyDbDialer`] (supports port `5433` and
+    /// AlloyDB Managed Connection Pooling port `6432`).
+    pub fn alloydb_dialer(mut self, dialer: AlloyDbDialer) -> Self {
+        self.alloydb_dialer = Some(dialer);
+        self
+    }
+
+    /// Enable a lazy `bb8` pool (`min_idle(0)`) of already-locked read-only PostgreSQL sessions
+    /// so repeated ADK tool calls reuse warm mTLS connections.
+    pub fn readonly_pool_size(mut self, max_size: u32) -> Self {
+        self.readonly_pool_size = max_size;
         self
     }
 
@@ -682,6 +699,9 @@ impl CloudSqlAdkToolsetBuilder {
                     AdkEngine::Postgres => {
                         let mut exec = SafePgExecutor::new(dialer, instance, user, db_name)
                             .with_guard_config(guard_cfg);
+                        if let Some(alloy) = self.alloydb_dialer {
+                            exec = exec.with_alloydb_dialer(alloy);
+                        }
                         if let Some(pw) = resolved_password {
                             exec = exec.with_password(pw);
                         }
@@ -690,6 +710,9 @@ impl CloudSqlAdkToolsetBuilder {
                         }
                         if let Some(sink) = audit_sink {
                             exec = exec.with_audit_sink(sink);
+                        }
+                        if self.readonly_pool_size > 0 {
+                            exec = exec.with_readonly_pool(self.readonly_pool_size);
                         }
                         CloudSqlToolbox::with_executor(exec)
                     }

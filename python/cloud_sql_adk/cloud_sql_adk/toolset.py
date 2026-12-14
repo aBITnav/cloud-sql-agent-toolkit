@@ -188,6 +188,12 @@ class CloudSqlToolset(BaseToolset):
             """Run EXPLAIN (FORMAT JSON) to check query cost and full-table scans before execution."""
             return await client.call_tool("explain_query", {"sql": sql})
 
+        async def compare_plans(sql_before: str, sql_after: str) -> dict[str, Any]:
+            """Quantitatively compare EXPLAIN (FORMAT JSON) plans (before vs. after rewrite/index)."""
+            return await client.call_tool(
+                "compare_plans", {"sql_before": sql_before, "sql_after": sql_after}
+            )
+
         async def query_readonly(sql: str) -> dict[str, Any]:
             """Execute a single firewalled, PII-redacted read-only SQL query over mTLS 1.3."""
             return await client.call_tool("query_readonly", {"sql": sql})
@@ -318,6 +324,7 @@ class CloudSqlToolset(BaseToolset):
             "list_tables": (list_tables, False),
             "describe_table": (describe_table, False),
             "explain_query": (explain_query, False),
+            "compare_plans": (compare_plans, False),
             "query_readonly": (query_readonly, False),
             "lint_migration": (lint_migration, False),
             "diagnose_performance": (diagnose_performance, False),

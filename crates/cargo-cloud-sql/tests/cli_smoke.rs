@@ -24,6 +24,7 @@ fn cli_supports_direct_and_cargo_subcommand_invocation() {
         "tf-drift",
         "bq-query",
         "sandbox",
+        "explain-diff",
     ] {
         assert!(stdout.contains(cmd), "missing subcommand '{cmd}' in --help");
     }

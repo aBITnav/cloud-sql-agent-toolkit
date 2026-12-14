@@ -260,6 +260,16 @@ pub struct AlloyDbDialer {
     dial_timeout: Duration,
 }
 
+impl fmt::Debug for AlloyDbDialer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AlloyDbDialer")
+            .field("api_base_url", &self.api_base_url)
+            .field("ip_type", &self.ip_type)
+            .field("server_port", &self.server_port)
+            .finish()
+    }
+}
+
 impl AlloyDbDialer {
     /// Start configuring an [`AlloyDbDialer`].
     pub fn builder() -> AlloyDbDialerBuilder {

@@ -21,6 +21,8 @@ from cloud_sql_adk import (  # noqa: E402
     CloudSqlMcpError,
     CloudSqlMemoryService,
     CloudSqlToolset,
+    InProcessSqliteToolset,
+    google_oidc_token_provider,
 )
 
 
@@ -293,6 +295,82 @@ class TestPythonCloudSqlAdkToolset(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(other_hits, [])
 
         await toolset.close()
+
+    async def test_google_oidc_token_provider_fetches_and_caches(self) -> None:
+        calls = {"count": 0}
+
+        class MetadataHandler(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+                return
+
+            def do_GET(self) -> None:  # noqa: N802
+                if self.headers.get("Metadata-Flavor") != "Google":
+                    self.send_response(403)
+                    self.end_headers()
+                    return
+                calls["count"] += 1
+                body = b"gcp-oidc-id-token-demo"
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        meta = ThreadingHTTPServer(("127.0.0.1", 0), MetadataHandler)
+        t = threading.Thread(target=meta.serve_forever, daemon=True)
+        t.start()
+        try:
+            url = f"http://127.0.0.1:{meta.server_port}/identity"
+            provider = google_oidc_token_provider(
+                "https://cloud-sql-mcp.run.app", metadata_url=url, cache_ttl_secs=60.0
+            )
+            tok1 = provider()
+            tok2 = provider()
+            self.assertEqual(tok1, "gcp-oidc-id-token-demo")
+            self.assertEqual(tok2, "gcp-oidc-id-token-demo")
+            self.assertEqual(calls["count"], 1)  # served from cache on second call
+        finally:
+            meta.shutdown()
+            meta.server_close()
+
+    async def test_in_process_sqlite_toolset_zero_server(self) -> None:
+        local_ts = InProcessSqliteToolset(
+            ":memory:",
+            init_sql=(
+                "CREATE TABLE users (id INTEGER PRIMARY KEY, email TEXT, tier TEXT);"
+                "INSERT INTO users VALUES (1, 'ceo@acme.com', 'enterprise');"
+            ),
+            tool_prefix="local_",
+        )
+        ctx = FakeReadonlyContext(state={"allow_write_proposals": True})
+        tools = {t.name: t for t in await local_ts.get_tools(ctx)}
+        self.assertIn("local_list_tables", tools)
+        self.assertIn("local_query_readonly", tools)
+        self.assertIn("local_propose_write", tools)
+
+        # Read-only query redacts PII email column automatically
+        res = await tools["local_query_readonly"].func(sql="SELECT id, email, tier FROM users")
+        self.assertEqual(res["rows"][0][1], "[REDACTED]")
+        self.assertEqual(res["rows"][0][2], "enterprise")
+
+        # Direct mutation is blocked
+        with self.assertRaises(PermissionError):
+            await tools["local_query_readonly"].func(sql="DELETE FROM users")
+
+        # SHA-256 hash-bound HITL approval commits real SQLite mutation
+        staged = await tools["local_propose_write"].func(
+            sql="UPDATE users SET tier = 'vip' WHERE id = 1",
+            reason="Upgrade enterprise account",
+            idempotency_key="local-vip-1",
+        )
+        pid = staged["proposal"]["id"]
+        sha = staged["proposal"]["sql_sha256"]
+        local_ts.approve_proposal(pid, "sre@acme.com", sha)
+        done = local_ts.execute_approved_proposal(pid, sha)
+        self.assertEqual(done["status"], "executed")
+
+        after = await tools["local_query_readonly"].func(sql="SELECT tier FROM users WHERE id = 1")
+        self.assertEqual(after["rows"][0][0], "vip")
+        await local_ts.close()
 
 
 if __name__ == "__main__":

@@ -337,7 +337,8 @@ async fn mcp_protocol_and_streamable_http_end_to_end() {
         .as_array()
         .unwrap()
         .clone();
-    assert_eq!(tools.len(), 10);
+    assert_eq!(tools.len(), 11);
+    assert!(tools.iter().any(|t| t["name"] == "compare_plans"));
     assert!(tools.iter().any(|t| t["name"] == "lint_migration"));
     assert!(tools.iter().any(|t| t["name"] == "diagnose_performance"));
     assert!(tools.iter().any(|t| t["name"] == "vector_search"));

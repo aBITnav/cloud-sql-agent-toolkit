@@ -12,8 +12,8 @@ use cargo_cloud_sql::{
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use cloud_sql_connector::{BranchCreateOptions, DialOptions, Dialer, IpType, RefreshStrategy};
 use cloud_sql_guard::{
-    format_insights_human, format_lint_report_human, format_schema_diff_human, InsightsConfig,
-    SafePgExecutor, SqlDialectKind,
+    format_insights_human, format_lint_report_human, format_plan_diff_human,
+    format_schema_diff_human, InsightsConfig, SafePgExecutor, SqlDialectKind,
 };
 use serde_json::json;
 use tokio::process::Command;
@@ -131,6 +131,10 @@ enum Commands {
     /// Manage isolated per-agent TTL-expiring SQLite scratch sandboxes (create, ls, prune),
     /// optionally pre-seeded with PII-scrubbed rows from Cloud SQL.
     Sandbox(SandboxArgs),
+
+    /// Quantitatively compare EXPLAIN (FORMAT JSON) plans for two SQL queries (before vs. after)
+    /// to verify cost reduction and sequential-scan elimination.
+    ExplainDiff(ExplainDiffArgs),
 }
 
 #[derive(Debug, Args)]
@@ -569,6 +573,28 @@ struct BqQueryArgs {
 struct SandboxArgs {
     #[command(subcommand)]
     action: SandboxAction,
+}
+
+#[derive(Debug, Args)]
+struct ExplainDiffArgs {
+    #[command(flatten)]
+    conn: ConnectionCommon,
+
+    /// Original read-only SELECT SQL query ("before").
+    #[arg(long)]
+    before: String,
+
+    /// Rewritten or optimized read-only SELECT SQL query ("after").
+    #[arg(long)]
+    after: String,
+
+    /// Exit with code 1 if the after plan regressed (higher cost or new Seq Scan).
+    #[arg(long, default_value_t = false)]
+    fail_on_regression: bool,
+
+    /// Emit structured JSON output.
+    #[arg(long, default_value_t = false)]
+    json: bool,
 }
 
 #[derive(Debug, Subcommand)]
@@ -1390,6 +1416,40 @@ async fn run_cli(cli: &Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                 }
             }
             Ok(ExitCode::SUCCESS)
+        }
+
+        Commands::ExplainDiff(args) => {
+            let dialer = build_dialer(
+                cli,
+                args.conn.iam,
+                args.conn.ip.into(),
+                RefreshStrategy::Lazy,
+            )
+            .await?;
+            let mut exec = SafePgExecutor::new(
+                dialer.clone(),
+                &args.conn.instance,
+                &args.conn.user,
+                &args.conn.db,
+            );
+            if let Some(pw) = &args.conn.password {
+                exec = exec.with_password(pw);
+            }
+            let report = exec.compare_plans(&args.before, &args.after).await?;
+            dialer.close().await;
+
+            if args.json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                print!("{}", format_plan_diff_human(&report));
+            }
+
+            let regressed = report.cost_delta > 0.01 || !report.seq_scans_introduced.is_empty();
+            if args.fail_on_regression && regressed {
+                Ok(ExitCode::FAILURE)
+            } else {
+                Ok(ExitCode::SUCCESS)
+            }
         }
     }
 }

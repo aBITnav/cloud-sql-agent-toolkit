@@ -12,17 +12,21 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use chrono::Utc;
-use cloud_sql_connector::{format_postgres_iam_user, DialOptions, Dialer, ReplicaRouter};
+use cloud_sql_connector::{
+    format_postgres_iam_user, AlloyDbDialer, DialOptions, Dialer, ReplicaRouter,
+};
 use cloud_sql_tokio_postgres::connect_with_config;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tokio_postgres::{Client, Config, SimpleQueryMessage};
+use tokio_postgres::{Client, Config, NoTls, SimpleQueryMessage};
 use tracing::{debug, info};
 
 use crate::ast::{classify_sql, validate_readonly_sql, SqlClassification};
 use crate::budget::{format_columnar_result, ColumnarResult, PiiRedactor};
 use crate::error::{GuardError, Result};
-use crate::explain::{evaluate_explain_json, ExplainVerdict};
+use crate::explain::{
+    compare_explain_verdicts, evaluate_explain_json, ExplainVerdict, PlanDiffReport,
+};
 use crate::firewall::{
     validate_firewall_sql, AgentQuotaTracker, AuditDecision, AuditEvent, AuditSink,
 };
@@ -114,10 +118,11 @@ pub struct DryRunResult {
     pub error: Option<String>,
 }
 
-/// Agent-safe executor for Cloud SQL for PostgreSQL.
+/// Agent-safe executor for Google Cloud SQL for PostgreSQL and AlloyDB for PostgreSQL.
 #[derive(Clone, Debug)]
 pub struct SafePgExecutor {
     dialer: Dialer,
+    alloydb_dialer: Option<AlloyDbDialer>,
     instance: String,
     replica_router: Option<ReplicaRouter>,
     user: String,
@@ -128,6 +133,127 @@ pub struct SafePgExecutor {
     redactor: PiiRedactor,
     quota_tracker: AgentQuotaTracker,
     audit_sink: Option<Arc<dyn AuditSink>>,
+    readonly_pool: Option<bb8::Pool<LockedReadOnlyManager>>,
+}
+
+#[derive(Clone, Debug)]
+struct LockedReadOnlyManager {
+    dialer: Dialer,
+    alloydb_dialer: Option<AlloyDbDialer>,
+    instance: String,
+    replica_router: Option<ReplicaRouter>,
+    user: String,
+    password: Option<String>,
+    dbname: String,
+    dial_options: DialOptions,
+    session_policy: SessionPolicy,
+}
+
+impl bb8::ManageConnection for LockedReadOnlyManager {
+    type Connection = Client;
+    type Error = GuardError;
+
+    async fn connect(&self) -> std::result::Result<Self::Connection, Self::Error> {
+        dial_pg_client(
+            &self.dialer,
+            self.alloydb_dialer.as_ref(),
+            &self.instance,
+            self.replica_router.as_ref(),
+            &self.user,
+            self.password.as_deref(),
+            &self.dbname,
+            &self.dial_options,
+            &self.session_policy,
+            true,
+        )
+        .await
+    }
+
+    async fn is_valid(&self, conn: &mut Self::Connection) -> std::result::Result<(), Self::Error> {
+        if conn.is_closed() {
+            return Err(GuardError::SqlParse(
+                "pooled Cloud SQL connection closed".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn has_broken(&self, conn: &mut Self::Connection) -> bool {
+        conn.is_closed()
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn dial_pg_client(
+    dialer: &Dialer,
+    alloydb_dialer: Option<&AlloyDbDialer>,
+    instance: &str,
+    replica_router: Option<&ReplicaRouter>,
+    user: &str,
+    password: Option<&str>,
+    dbname: &str,
+    dial_options: &DialOptions,
+    policy: &SessionPolicy,
+    use_replica: bool,
+) -> Result<Client> {
+    let target_instance = if use_replica {
+        match replica_router {
+            Some(router) => router.select_read_target().await?,
+            None => instance.to_string(),
+        }
+    } else {
+        instance.to_string()
+    };
+
+    let mut pg_cfg = Config::new();
+    let formatted_user = if password.is_none() {
+        format_postgres_iam_user(user)
+    } else {
+        user.to_string()
+    };
+    pg_cfg.user(formatted_user);
+    if let Some(pw) = password {
+        pg_cfg.password(pw);
+    }
+    pg_cfg.dbname(dbname);
+    pg_cfg.options(policy.postgres_startup_options());
+
+    if let Some(alloy) = alloydb_dialer {
+        let tls_stream = alloy.connect(&target_instance).await?;
+        let (client, connection) = pg_cfg.connect_raw(tls_stream, NoTls).await?;
+        tokio::spawn(async move {
+            if let Err(err) = connection.await {
+                debug!(error = %err, "guarded AlloyDB PostgreSQL connection closed");
+            }
+        });
+        return Ok(client);
+    }
+
+    let (client, connection) =
+        connect_with_config(dialer, &target_instance, &pg_cfg, dial_options).await?;
+
+    tokio::spawn(async move {
+        if let Err(err) = connection.await {
+            debug!(error = %err, "guarded Cloud SQL PostgreSQL connection closed");
+        }
+    });
+
+    Ok(client)
+}
+
+enum ClientLease<'a> {
+    Pooled(bb8::PooledConnection<'a, LockedReadOnlyManager>),
+    Direct(Client),
+}
+
+impl std::ops::Deref for ClientLease<'_> {
+    type Target = Client;
+    fn deref(&self) -> &Self::Target {
+        match self {
+            ClientLease::Pooled(c) => c,
+            ClientLease::Direct(c) => c,
+        }
+    }
 }
 
 impl SafePgExecutor {
@@ -141,6 +267,7 @@ impl SafePgExecutor {
     ) -> Self {
         Self {
             dialer,
+            alloydb_dialer: None,
             instance: instance.into(),
             replica_router: None,
             user: user.into(),
@@ -151,7 +278,77 @@ impl SafePgExecutor {
             redactor: PiiRedactor::new(),
             quota_tracker: AgentQuotaTracker::new(),
             audit_sink: None,
+            readonly_pool: None,
         }
+    }
+
+    /// Route mTLS 1.3 PostgreSQL connections through an [`AlloyDbDialer`] (supports direct port
+    /// `5433` and AlloyDB Managed Connection Pooling port `6432`) so the full AI Firewall,
+    /// Semantic Layer, and HITL Approval Queue protect Google Cloud AlloyDB instances.
+    pub fn with_alloydb_dialer(mut self, dialer: AlloyDbDialer) -> Self {
+        self.alloydb_dialer = Some(dialer);
+        self
+    }
+
+    /// Enable a lazy `bb8` pool (`min_idle(0)`, Cloud Run safe) of already-locked read-only
+    /// PostgreSQL sessions (`-c cloudsql_session_read_only=locked`) so repeated agent tool calls
+    /// reuse warm mTLS connections instead of re-handshaking on every query.
+    pub fn with_readonly_pool(mut self, max_size: u32) -> Self {
+        let manager = LockedReadOnlyManager {
+            dialer: self.dialer.clone(),
+            alloydb_dialer: self.alloydb_dialer.clone(),
+            instance: self.instance.clone(),
+            replica_router: self.replica_router.clone(),
+            user: self.user.clone(),
+            password: self.password.clone(),
+            dbname: self.dbname.clone(),
+            dial_options: self.dial_options.clone(),
+            session_policy: self.config.session_policy.clone(),
+        };
+        let pool = bb8::Pool::builder()
+            .max_size(max_size.max(1))
+            .min_idle(Some(0))
+            .max_lifetime(Some(std::time::Duration::from_secs(50 * 60)))
+            .build_unchecked(manager);
+        self.readonly_pool = Some(pool);
+        self
+    }
+
+    /// Return a lightweight scoped clone of this executor enforcing a per-request tenant filter
+    /// (`WHERE <column> = '<value>'`) while sharing the underlying dialer, pool, quotas, and audit
+    /// sink (ideal for per-request OIDC JWT multi-tenant isolation).
+    pub fn scoped_to_tenant(
+        &self,
+        column: impl Into<String>,
+        value: impl Into<String>,
+        agent_override: Option<String>,
+    ) -> Self {
+        let mut cloned = self.clone();
+        cloned.config.firewall = cloned
+            .config
+            .firewall
+            .clone()
+            .with_tenant_scope(column, value);
+        if let Some(agent) = agent_override {
+            let mut ctx = cloned
+                .config
+                .agent_context
+                .clone()
+                .unwrap_or_else(|| crate::telemetry::AgentContext::new(&agent));
+            ctx.agent = agent;
+            cloned.config.agent_context = Some(ctx);
+        }
+        cloned
+    }
+
+    /// Returns `true` if read-only `bb8` session pooling is enabled.
+    pub fn has_readonly_pool(&self) -> bool {
+        self.readonly_pool.is_some()
+    }
+
+    /// Returns `true` if this executor dials Google Cloud AlloyDB instead of Cloud SQL.
+    pub fn is_alloydb(&self) -> bool {
+        self.alloydb_dialer.is_some()
     }
 
     /// Route all read-only queries (`query_readonly`, `explain_query`, `list_tables`,
@@ -250,40 +447,36 @@ impl SafePgExecutor {
         &self.instance
     }
 
-    async fn connect_client(&self, policy: &SessionPolicy, use_replica: bool) -> Result<Client> {
-        let target_instance = if use_replica {
-            match &self.replica_router {
-                Some(router) => router.select_read_target().await?,
-                None => self.instance.clone(),
+    async fn connect_client(
+        &self,
+        policy: &SessionPolicy,
+        use_replica: bool,
+    ) -> Result<ClientLease<'_>> {
+        if use_replica && policy == &self.config.session_policy {
+            if let Some(pool) = &self.readonly_pool {
+                let conn = pool.get().await.map_err(|e| match e {
+                    bb8::RunError::User(g) => g,
+                    bb8::RunError::TimedOut => GuardError::SqlParse(
+                        "timed out waiting for pooled read-only connection".into(),
+                    ),
+                })?;
+                return Ok(ClientLease::Pooled(conn));
             }
-        } else {
-            self.instance.clone()
-        };
-
-        let mut pg_cfg = Config::new();
-        let formatted_user = if self.password.is_none() {
-            format_postgres_iam_user(&self.user)
-        } else {
-            self.user.clone()
-        };
-        pg_cfg.user(formatted_user);
-        if let Some(pw) = &self.password {
-            pg_cfg.password(pw);
         }
-        pg_cfg.dbname(&self.dbname);
-        pg_cfg.options(policy.postgres_startup_options());
-
-        let (client, connection) =
-            connect_with_config(&self.dialer, &target_instance, &pg_cfg, &self.dial_options)
-                .await?;
-
-        tokio::spawn(async move {
-            if let Err(err) = connection.await {
-                debug!(error = %err, "guarded Cloud SQL PostgreSQL connection closed");
-            }
-        });
-
-        Ok(client)
+        let client = dial_pg_client(
+            &self.dialer,
+            self.alloydb_dialer.as_ref(),
+            &self.instance,
+            self.replica_router.as_ref(),
+            &self.user,
+            self.password.as_deref(),
+            &self.dbname,
+            &self.dial_options,
+            policy,
+            use_replica,
+        )
+        .await?;
+        Ok(ClientLease::Direct(client))
     }
 
     fn tag_sql(&self, sql: &str, tool_override: Option<&str>) -> String {
@@ -316,6 +509,14 @@ impl SafePgExecutor {
             .connect_client(&self.config.session_policy, true)
             .await?;
         self.explain_on_client(&client, sql).await
+    }
+
+    /// Quantitatively compare two read-only SQL queries (`sql_before` vs. `sql_after`) via
+    /// `EXPLAIN (FORMAT JSON)` to verify cost reduction and sequential-scan elimination.
+    pub async fn compare_plans(&self, sql_before: &str, sql_after: &str) -> Result<PlanDiffReport> {
+        let before = self.explain_query(sql_before).await?;
+        let after = self.explain_query(sql_after).await?;
+        Ok(compare_explain_verdicts(before, after))
     }
 
     async fn explain_on_client(&self, client: &Client, sql: &str) -> Result<ExplainVerdict> {

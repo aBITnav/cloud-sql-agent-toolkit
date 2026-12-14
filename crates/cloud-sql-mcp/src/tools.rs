@@ -9,10 +9,10 @@ use std::time::Duration;
 
 use cloud_sql_connector::{DiagOptions, Dialer};
 use cloud_sql_guard::{
-    classify_sql, compile_metric_query, lint_migration_sql, ApprovalQueue, GuardError,
-    GuardedQueryResult, InsightsConfig, MetricQueryRequest, MigrationLintOptions, ProposalStatus,
-    ProposeWriteInput, PutMemoryInput, SafeMySqlExecutor, SafePgExecutor, SemanticLayer,
-    SqlDialectKind, SqliteAgentMemoryStore, WriteProposal,
+    classify_sql, compile_metric_query, dispatch_approval_webhook, lint_migration_sql,
+    ApprovalQueue, GuardError, GuardedQueryResult, InsightsConfig, MetricQueryRequest,
+    MigrationLintOptions, ProposalStatus, ProposeWriteInput, PutMemoryInput, SafeMySqlExecutor,
+    SafePgExecutor, SemanticLayer, SqlDialectKind, SqliteAgentMemoryStore, WriteProposal,
 };
 use serde_json::{json, Value};
 
@@ -126,6 +126,29 @@ impl CloudSqlToolbox {
     /// Borrow the configured [`SqliteAgentMemoryStore`], if any.
     pub fn memory_store(&self) -> Option<&SqliteAgentMemoryStore> {
         self.memory_store.as_ref()
+    }
+
+    /// Return a lightweight per-request clone dynamically scoped to `WHERE <tenant_col> = '<tenant_val>'`
+    /// (used when OIDC/JWT authentication extracts a verified caller `tenant_id` claim).
+    pub fn scoped_to_tenant(
+        &self,
+        tenant_col: &str,
+        tenant_val: &str,
+        agent_override: Option<String>,
+    ) -> Self {
+        let mut cloned = self.clone();
+        if let Some(backend) = &self.backend {
+            let scoped_backend = match backend.as_ref() {
+                GuardedBackend::Postgres(pg) => GuardedBackend::Postgres(pg.scoped_to_tenant(
+                    tenant_col,
+                    tenant_val,
+                    agent_override,
+                )),
+                GuardedBackend::Mysql(my) => GuardedBackend::Mysql(my.clone()),
+            };
+            cloned.backend = Some(Arc::new(scoped_backend));
+        }
+        cloned
     }
 
     /// Execute a human-approved proposal once after verifying its status, TTL, and canonical
@@ -263,6 +286,24 @@ impl CloudSqlToolbox {
                             }
                         },
                         "required": ["sql"]
+                    }),
+                },
+                McpToolDefinition {
+                    name: "compare_plans".to_string(),
+                    description: "Quantitatively compare EXPLAIN (FORMAT JSON) plans for two read-only SQL queries (sql_before vs. sql_after) to prove cost reduction and sequential-scan elimination.".to_string(),
+                    input_schema: json!({
+                        "type": "object",
+                        "properties": {
+                            "sql_before": {
+                                "type": "string",
+                                "description": "Original read-only SELECT/WITH SQL query."
+                            },
+                            "sql_after": {
+                                "type": "string",
+                                "description": "Rewritten or optimized read-only SELECT/WITH SQL query."
+                            }
+                        },
+                        "required": ["sql_before", "sql_after"]
                     }),
                 },
                 McpToolDefinition {
@@ -528,6 +569,7 @@ impl CloudSqlToolbox {
             "list_tables" => self.handle_list_tables(args).await,
             "describe_table" => self.handle_describe_table(args).await,
             "explain_query" => self.handle_explain_query(args).await,
+            "compare_plans" => self.handle_compare_plans(args).await,
             "query_readonly" => self.handle_query_readonly(args).await,
             "lint_migration" => self.handle_lint_migration(args).await,
             "diagnose_performance" => self.handle_diagnose_performance(args).await,
@@ -659,6 +701,32 @@ impl CloudSqlToolbox {
         match res {
             Ok(verdict) => McpCallResult::json_ok(&verdict),
             Err(err) => guard_err_to_mcp(err),
+        }
+    }
+
+    async fn handle_compare_plans(&self, args: &Value) -> McpCallResult {
+        let Some(backend) = &self.backend else {
+            return McpCallResult::json_err(&json!({ "error": "no database instance configured" }));
+        };
+        let Some(sql_before) = args.get("sql_before").and_then(Value::as_str) else {
+            return McpCallResult::json_err(
+                &json!({ "error": "missing required argument 'sql_before'" }),
+            );
+        };
+        let Some(sql_after) = args.get("sql_after").and_then(Value::as_str) else {
+            return McpCallResult::json_err(
+                &json!({ "error": "missing required argument 'sql_after'" }),
+            );
+        };
+        match backend.as_ref() {
+            GuardedBackend::Postgres(e) => match e.compare_plans(sql_before, sql_after).await {
+                Ok(diff) => McpCallResult::json_ok(&diff),
+                Err(err) => guard_err_to_mcp(err),
+            },
+            GuardedBackend::Mysql(_) => McpCallResult::json_err(&json!({
+                "error_code": "COMPARE_PLANS_POSTGRES_ONLY",
+                "message": "compare_plans currently targets PostgreSQL EXPLAIN (FORMAT JSON)."
+            })),
         }
     }
 
@@ -1213,14 +1281,26 @@ impl CloudSqlToolbox {
             dry_run,
             backup_report,
         }) {
-            Ok(proposal) => McpCallResult::json_ok(&json!({
-                "proposal": proposal,
-                "next_steps": {
-                    "approve_endpoint": format!("POST /v1/approvals/{}/approve", proposal.id),
-                    "execute_endpoint": format!("POST /v1/approvals/{}/execute", proposal.id),
-                    "required_sha256": proposal.sql_sha256,
-                }
-            })),
+            Ok(proposal) => {
+                let webhook_status = match queue.webhook() {
+                    Some(cfg) => match dispatch_approval_webhook(cfg, &proposal).await {
+                        Ok(code) => Some(
+                            json!({ "delivered": (200..300).contains(&code), "http_status": code }),
+                        ),
+                        Err(err) => Some(json!({ "delivered": false, "error": err })),
+                    },
+                    None => None,
+                };
+                McpCallResult::json_ok(&json!({
+                    "proposal": proposal,
+                    "webhook": webhook_status,
+                    "next_steps": {
+                        "approve_endpoint": format!("POST /v1/approvals/{}/approve", proposal.id),
+                        "execute_endpoint": format!("POST /v1/approvals/{}/execute", proposal.id),
+                        "required_sha256": proposal.sql_sha256,
+                    }
+                }))
+            }
             Err(err) => guard_err_to_mcp(err),
         }
     }
