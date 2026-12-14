@@ -80,13 +80,13 @@ Every capability in this workspace directly targets a recurring real-world pain 
 
 | Crate | Purpose | Transport / Surface |
 | :--- | :--- | :--- |
-| **[`cloud-sql-connector`](crates/cloud-sql-connector)** | Core async dialer (`CloudSqlStream`), ADC & **Service Account Impersonation**, **DNS TXT Advanced DR failover**, **`ReplicaRouter`** (`--require-replica`), strict `rustls` mTLS 1.3 verifier (Internal CA CN + CAS trailing-dot SAN), **Background** & **Lazy** refresh, Cloud Run preset, `CSQL_*` diagnostics, and backup/PITR verification. | Direct mTLS 1.3 (port 3307) |
+| **[`cloud-sql-connector`](crates/cloud-sql-connector)** | Core async dialer (`CloudSqlStream`) + **native AlloyDB mTLS 1.3 provider (`AlloyDbDialer`, ports 5433/6432)**, ADC & SA Impersonation, DNS TXT DR failover, `ReplicaRouter`, **Ephemeral PITR Branching (`create_branch` / `prune_expired_branches`)**, Full-Jitter reconnect backoff, Managed Connection Pooling diagnostics, `CSQL_*` doctor checks, and backup/PITR verification. | Direct mTLS 1.3 (ports 3307 / 5433 / 6432) |
 | **[`cloud-sql-tokio-postgres`](crates/cloud-sql-tokio-postgres)** | Drop-in `connect()`, `connect_readonly_locked()`, `connect_with_config()`, `deadpool` (`CloudSqlDeadpoolManager`), and `bb8` (`CloudSqlBb8Manager`) managed pools. | **Zero-copy** (`Config::connect_raw`) |
-| **[`cloud-sql-sqlx`](crates/cloud-sql-sqlx)** | `CloudSqlPgPool` & `CloudSqlMySqlPool` (`Deref<Target = sqlx::Pool<_>>`) with `.cloud_run_defaults()`, `.readonly_locked()`, and `.close_on_sigterm()`. | Owned in-process `127.0.0.1:0` bridge |
-| **[`cloud-sql-sea-orm`](crates/cloud-sql-sea-orm)** | `CloudSqlSeaOrmConnection` (`Deref<Target = sea_orm::DatabaseConnection>`) for PostgreSQL & MySQL with Cloud Run & read-only presets. | Wraps `cloud-sql-sqlx` |
-| **[`cloud-sql-guard`](crates/cloud-sql-guard)** | **AI Database Firewall & Safety Engine** for **PostgreSQL & MySQL**: irreversible `-c cloudsql_session_read_only=locked`, `sqlparser` AST gate, declarative table/schema allow/deny lists, mandatory AST tenant scoping, indirect prompt-injection sanitizer, per-agent QPM/row quotas, JSONL audit trail, `EXPLAIN` cost gate, PII redaction, token budgeter, W3C `sqlcommenter`, zero-downtime migration lock linter (`MIG001`–`MIG008`), schema diff, Query Insights & Index Advisor, and `BEGIN…ROLLBACK` dry-runs. | `SafePgExecutor` & `SafeMySqlExecutor` |
-| **[`cloud-sql-mcp`](crates/cloud-sql-mcp)** | Native zero-sidecar Rust **MCP (2025-03-26)** server (9 tools including `lint_migration` & `diagnose_performance`) **+ Stateless Serverless HTTP Data API** (`POST /v1/query`, `POST /v1/batch`, TTL-cached declarative `POST /v1/endpoints/<name>`) over `stdio` or HTTP with constant-time Bearer auth, `--policy-file`, `--audit-log`, `--discover-replicas`, `--require-replica`, and SA impersonation. | `cloud-sql-mcp` binary + ~15 MB distroless `Dockerfile` |
-| **[`cargo-cloud-sql`](crates/cargo-cloud-sql)** | Zero-proxy Cargo CLI: `prepare`, `run --lint --verify-backup`, `lint` (live-aware lock-hazard DDL linter), `diff` (zero-proxy schema drift), `insights` (slow queries & index advisor), `pull-sample` (PII-scrubbed local SQLite/JSON snapshots), `doctor --json`, `ls --json`, and local `proxy`. | `cargo cloud-sql <cmd>` CLI |
+| **[`cloud-sql-sqlx`](crates/cloud-sql-sqlx)** | `CloudSqlPgPool` & `CloudSqlMySqlPool` (`Deref<Target = sqlx::Pool<_>>`) with `.cloud_run_defaults()`, `.managed_pool_defaults()` (PgBouncer transaction-mode safe), `.readonly_locked()`, and `.close_on_sigterm()`. | Owned in-process `127.0.0.1:0` bridge |
+| **[`cloud-sql-sea-orm`](crates/cloud-sql-sea-orm)** | `CloudSqlSeaOrmConnection` (`Deref<Target = sea_orm::DatabaseConnection>`) for PostgreSQL & MySQL with Cloud Run, Managed Pooling, and read-only presets. | Wraps `cloud-sql-sqlx` |
+| **[`cloud-sql-guard`](crates/cloud-sql-guard)** | **AI Database Firewall, R/W Splitter & Safety Engine** for **PostgreSQL & MySQL**: irreversible `-c cloudsql_session_read_only=locked`, `sqlparser` AST gate, declarative table/schema allow/deny lists, mandatory AST tenant scoping, indirect prompt-injection sanitizer, per-agent QPM/row quotas, JSONL audit trail, `EXPLAIN` cost gate, PII redaction, **`pgvector` `<vector(N)>` token compaction + Vector Index Advisor**, **Transparent `ReadWriteRouter` (read-your-own-writes + replica-lag circuit breaker)**, migration lock linter (`MIG001`–`MIG008`), schema diff, Query Insights, and `BEGIN…ROLLBACK` dry-runs. | `SafePgExecutor`, `SafeMySqlExecutor`, `ReadWriteRouter` |
+| **[`cloud-sql-mcp`](crates/cloud-sql-mcp)** | Native zero-sidecar Rust **MCP (2025-03-26)** server (**10 tools** including `vector_search`, `lint_migration`, `diagnose_performance`, **MCP Resources**, **MCP Prompts**, **RFC 9728 OAuth 2.1 metadata**, and **Prometheus `GET /metrics`**) **+ Stateless Serverless HTTP Data API** (`POST /v1/query`, `POST /v1/batch`, TTL-cached `POST /v1/endpoints/<name>`). | `cloud-sql-mcp` binary + ~15 MB distroless `Dockerfile` |
+| **[`cargo-cloud-sql`](crates/cargo-cloud-sql)** | Zero-proxy Cargo CLI: `prepare`, `run --lint --verify-backup`, `lint`, `diff`, `insights`, `pull-sample`, **`emulator` (offline mTLS 1.3 + SQLite Cloud SQL emulator)**, **`branch` (`create`/`ls`/`delete`/`prune` ephemeral PITR clones)**, `doctor --json`, `ls --json`, and local `proxy`. | `cargo cloud-sql <cmd>` CLI |
 
 ---
 
@@ -203,6 +203,13 @@ cargo cloud-sql insights -i my-proj:us-central1:prod-pg --iam
 
 # Pull a PII-scrubbed local SQLite sample DB for offline dev & agent testing:
 cargo cloud-sql pull-sample -i my-proj:us-central1:prod-pg --iam --rows 200 --out ./dev_sample.sqlite
+
+# Start a zero-credential offline Cloud SQL Emulator (Admin API + mTLS 1.3 + SQLite):
+cargo cloud-sql emulator --instance local-dev:us-central1:emulator-pg --sqlite ./local.db
+
+# Neon-style ephemeral PITR database branches for PR previews (with auto-TTL pruning):
+cargo cloud-sql branch create pr-142 --from my-proj:us-central1:prod-pg --ttl 24h
+cargo cloud-sql branch prune -p my-proj
 ```
 
 ---

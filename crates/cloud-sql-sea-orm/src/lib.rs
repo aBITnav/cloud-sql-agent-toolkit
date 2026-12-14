@@ -163,6 +163,13 @@ impl CloudSqlSeaOrmPgBuilder {
         self
     }
 
+    /// Apply Managed Connection Pooling (PgBouncer transaction mode) defaults: disables prepared
+    /// statement caching (`statement_cache_capacity(0)`) + Cloud Run lifetime bounds.
+    pub fn managed_pool_defaults(mut self) -> Self {
+        self.inner = self.inner.managed_pool_defaults();
+        self
+    }
+
     /// Lock every PostgreSQL session to `cloudsql_session_read_only=locked`.
     pub fn readonly_locked(mut self, stmt_timeout: Duration, lock_timeout: Duration) -> Self {
         self.inner = self.inner.readonly_locked(stmt_timeout, lock_timeout);

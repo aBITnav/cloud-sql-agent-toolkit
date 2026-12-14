@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -150,6 +151,15 @@ pub struct BackupConfiguration {
     pub transaction_log_retention_days: Option<i32>,
 }
 
+/// Managed Connection Pooling configuration reported by Cloud SQL Enterprise Plus.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConnectionPoolConfig {
+    /// `true` when Cloud SQL Managed Connection Pooling (PgBouncer-style) is active.
+    #[serde(default)]
+    pub connection_pooling_enabled: bool,
+}
+
 /// Instance configuration settings returned by `instances.get` / `instances.list`.
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -163,6 +173,12 @@ pub struct InstanceSettings {
     /// Backup and PITR configuration.
     #[serde(default)]
     pub backup_configuration: Option<BackupConfiguration>,
+    /// Managed Connection Pooling configuration (Enterprise Plus).
+    #[serde(default)]
+    pub connection_pool_config: Option<ConnectionPoolConfig>,
+    /// Custom GCP resource labels attached to the instance (used by `cargo cloud-sql branch`).
+    #[serde(default)]
+    pub user_labels: HashMap<String, String>,
 }
 
 /// Cloud SQL instance metadata returned by `instances.get` and `instances.list`.
@@ -479,6 +495,89 @@ impl AdminApiClient {
 
         let parsed: GenerateEphemeralCertResponse = Self::decode_response(resp).await?;
         Ok((parsed, login_token_expiry))
+    }
+
+    /// Initiate a Cloud SQL PITR clone (`POST /sql/v1beta4/projects/{project}/instances/{source}/clone`).
+    pub async fn clone_instance(
+        &self,
+        project: &str,
+        source_instance: &str,
+        destination_instance: &str,
+        point_in_time: Option<&str>,
+    ) -> Result<serde_json::Value> {
+        let token = self.token_provider.token(&[SQL_ADMIN_SCOPE]).await?;
+        let url = format!(
+            "{}/sql/v1beta4/projects/{project}/instances/{source_instance}/clone",
+            self.base_url
+        );
+
+        let mut clone_ctx = serde_json::json!({
+            "kind": "sql#cloneContext",
+            "destinationInstanceName": destination_instance,
+        });
+        if let Some(pit) = point_in_time {
+            clone_ctx["pointInTime"] = serde_json::Value::String(pit.to_string());
+        }
+
+        let resp = self
+            .http
+            .post(&url)
+            .bearer_auth(&token.value)
+            .json(&serde_json::json!({ "cloneContext": clone_ctx }))
+            .send()
+            .await?;
+
+        Self::decode_response(resp).await
+    }
+
+    /// Patch `settings.userLabels` on a Cloud SQL instance (`PATCH /sql/v1beta4/projects/{project}/instances/{name}`).
+    pub async fn patch_instance_labels(
+        &self,
+        project: &str,
+        instance_name: &str,
+        labels: &HashMap<String, String>,
+    ) -> Result<serde_json::Value> {
+        let token = self.token_provider.token(&[SQL_ADMIN_SCOPE]).await?;
+        let url = format!(
+            "{}/sql/v1beta4/projects/{project}/instances/{instance_name}",
+            self.base_url
+        );
+
+        let resp = self
+            .http
+            .patch(&url)
+            .bearer_auth(&token.value)
+            .json(&serde_json::json!({
+                "settings": {
+                    "userLabels": labels
+                }
+            }))
+            .send()
+            .await?;
+
+        Self::decode_response(resp).await
+    }
+
+    /// Delete a Cloud SQL instance (`DELETE /sql/v1beta4/projects/{project}/instances/{name}`).
+    pub async fn delete_instance(
+        &self,
+        project: &str,
+        instance_name: &str,
+    ) -> Result<serde_json::Value> {
+        let token = self.token_provider.token(&[SQL_ADMIN_SCOPE]).await?;
+        let url = format!(
+            "{}/sql/v1beta4/projects/{project}/instances/{instance_name}",
+            self.base_url
+        );
+
+        let resp = self
+            .http
+            .delete(&url)
+            .bearer_auth(&token.value)
+            .send()
+            .await?;
+
+        Self::decode_response(resp).await
     }
 
     async fn decode_response<T: serde::de::DeserializeOwned>(resp: reqwest::Response) -> Result<T> {

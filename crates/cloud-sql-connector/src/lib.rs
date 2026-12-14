@@ -35,7 +35,9 @@
 //! ```
 
 pub mod admin_api;
+pub mod alloydb;
 pub mod auth;
+pub mod branch;
 pub mod cache;
 pub mod config;
 pub mod crypto;
@@ -48,13 +50,27 @@ pub mod proxy;
 pub mod router;
 pub mod tls;
 
-pub use admin_api::{BackupConfiguration, BackupRun, DatabaseFlag, InstanceResource, ServerCaMode};
+pub use admin_api::{
+    BackupConfiguration, BackupRun, ConnectionPoolConfig, DatabaseFlag, InstanceResource,
+    ServerCaMode,
+};
+pub use alloydb::{
+    AlloyDbClientCertResponse, AlloyDbConnectionInfo, AlloyDbDialer, AlloyDbDialerBuilder,
+    AlloyDbInstanceUri, ALLOYDB_MANAGED_POOL_PORT, ALLOYDB_SERVER_PORT,
+    DEFAULT_ALLOYDB_API_BASE_URL,
+};
 #[cfg(feature = "gcp-adc")]
 pub use auth::GcpAdcTokenProvider;
 pub use auth::{
     AccessToken, ImpersonatedTokenProvider, StaticTokenProvider, TokenProvider,
     CLOUD_PLATFORM_SCOPE, DEFAULT_IAM_CREDENTIALS_BASE_URL,
 };
+pub use branch::{
+    build_branch_instance_name, create_branch, delete_branch, list_branches,
+    prune_expired_branches, sanitize_branch_slug, BranchCreateOptions, BranchInfo,
+    BranchPruneReport, LABEL_BRANCH_NAME, LABEL_BRANCH_PARENT, LABEL_EXPIRES_AT,
+};
+pub use cache::compute_full_jitter_delay;
 pub use config::{
     AuthType, DialOptions, IpType, RefreshStrategy, CLOUD_SQL_SERVER_PORT,
     DEFAULT_ADMIN_API_BASE_URL, DEFAULT_DIAL_TIMEOUT, DEFAULT_KEEPALIVE, DEFAULT_REFRESH_BUFFER,

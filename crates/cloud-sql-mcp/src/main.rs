@@ -9,7 +9,7 @@ use cloud_sql_guard::{
     AgentContext, FirewallPolicy, GuardConfig, JsonlFileAuditSink, SafeMySqlExecutor,
     SafePgExecutor, SessionPolicy,
 };
-use cloud_sql_mcp::{CloudSqlToolbox, DataApiConfig, McpServer};
+use cloud_sql_mcp::{CloudSqlToolbox, DataApiConfig, McpServer, OAuthProtectedResourceMetadata};
 use tracing_subscriber::EnvFilter;
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -173,6 +173,15 @@ struct Cli {
     /// Optional JSON file defining declarative named parameterized HTTP endpoints (implies --enable-data-api).
     #[arg(long, env = "CLOUDSQL_ENDPOINTS_FILE")]
     endpoints_file: Option<PathBuf>,
+
+    /// Advertise RFC 9728 OAuth 2.1 protected resource metadata at /.well-known/oauth-protected-resource
+    /// with this canonical resource URL (e.g., https://cloud-sql-mcp-xxx.run.app).
+    #[arg(long, env = "MCP_OAUTH_RESOURCE_URL")]
+    oauth_resource_url: Option<String>,
+
+    /// Trusted OAuth 2.1 / OIDC authorization server issuer URL(s) (defaults to https://accounts.google.com).
+    #[arg(long, env = "MCP_OAUTH_ISSUERS", value_delimiter = ',')]
+    oauth_issuers: Vec<String>,
 }
 
 #[tokio::main]
@@ -295,6 +304,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         server = server.with_data_api(data_cfg);
     } else if cli.enable_data_api {
         server = server.with_data_api(DataApiConfig::enabled());
+    }
+    if let Some(resource_url) = cli.oauth_resource_url {
+        let issuers = if cli.oauth_issuers.is_empty() {
+            vec!["https://accounts.google.com".to_string()]
+        } else {
+            cli.oauth_issuers.clone()
+        };
+        server = server.with_oauth_metadata(OAuthProtectedResourceMetadata {
+            resource: resource_url,
+            authorization_servers: issuers,
+            bearer_methods_supported: vec!["header".to_string()],
+            scopes_supported: vec![
+                "openid".to_string(),
+                "https://www.googleapis.com/auth/sqlservice.login".to_string(),
+            ],
+        });
     }
 
     let bind_addr: SocketAddr = match cli.bind {

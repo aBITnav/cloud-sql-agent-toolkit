@@ -131,3 +131,92 @@ impl McpCallResult {
         }
     }
 }
+
+/// Static MCP Resource definition returned by `resources/list`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpResource {
+    /// Resource URI (e.g., `cloudsql://schema`).
+    pub uri: String,
+    /// Human-readable display name.
+    pub name: String,
+    /// Description of what context this resource provides.
+    pub description: String,
+    /// MIME type (`application/json`).
+    pub mime_type: String,
+}
+
+/// Parameterized MCP Resource Template returned by `resources/templates/list`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpResourceTemplate {
+    /// RFC 6570 URI template (e.g., `cloudsql://table/{schema}/{table}`).
+    pub uri_template: String,
+    /// Human-readable display name.
+    pub name: String,
+    /// Description of the parameterized resource.
+    pub description: String,
+    /// MIME type (`application/json`).
+    pub mime_type: String,
+}
+
+/// Resource payload returned inside `resources/read`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpResourceContent {
+    /// Resolved URI.
+    pub uri: String,
+    /// MIME type (`application/json`).
+    pub mime_type: String,
+    /// UTF-8 serialized content.
+    pub text: String,
+}
+
+/// Argument metadata for an [`McpPrompt`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpPromptArgument {
+    /// Argument name.
+    pub name: String,
+    /// Argument description.
+    pub description: String,
+    /// Whether the argument is required.
+    pub required: bool,
+}
+
+/// Reusable MCP Prompt template returned by `prompts/list`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpPrompt {
+    /// Prompt slug (invoked as a slash-command in MCP clients).
+    pub name: String,
+    /// Clear description of the prompt workflow.
+    pub description: String,
+    /// Expected template arguments.
+    #[serde(default)]
+    pub arguments: Vec<McpPromptArgument>,
+}
+
+/// Prompt message returned by `prompts/get`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpPromptMessage {
+    /// Conversation role (`"user"` or `"assistant"`).
+    pub role: String,
+    /// Prompt text content.
+    pub content: McpContent,
+}
+
+/// RFC 9728 OAuth 2.1 Protected Resource Metadata advertised on
+/// `GET /.well-known/oauth-protected-resource`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OAuthProtectedResourceMetadata {
+    /// Canonical protected resource URL (e.g., `https://cloud-sql-mcp.example.run.app`).
+    pub resource: String,
+    /// Trusted OAuth 2.1 / OIDC authorization servers (e.g., `["https://accounts.google.com"]`).
+    pub authorization_servers: Vec<String>,
+    /// Supported bearer token delivery mechanisms (`["header"]`).
+    pub bearer_methods_supported: Vec<String>,
+    /// Supported OAuth scopes.
+    pub scopes_supported: Vec<String>,
+}

@@ -118,6 +118,9 @@ pub struct ColumnarResult {
     /// Indirect prompt-injection payloads detected and neutralized in returned cells.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub prompt_injection_findings: Vec<InjectionFinding>,
+    /// Columns whose `pgvector` embedding cells were compacted into `<vector(N)>` summaries.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub compacted_vector_columns: Vec<String>,
 }
 
 /// Format raw positional rows into a compact, token-budgeted, PII-redacted [`ColumnarResult`].
@@ -146,6 +149,7 @@ pub fn format_columnar_result(
     let mut rows = Vec::new();
     let mut truncated = false;
     let mut truncation_reason = None;
+    let mut compacted_vec_col_flags = vec![false; columns.len()];
 
     for raw_row in raw_rows {
         if rows.len() >= config.max_rows {
@@ -165,7 +169,19 @@ pub fn format_columnar_result(
             let sanitized = if is_sensitive && !cell.is_null() {
                 Value::String(REDACTED_MARKER.to_string())
             } else {
-                sanitize_cell(cell, config.redact_pii, config.max_cell_chars, redactor)
+                let (val, was_vector) = sanitize_cell(
+                    cell,
+                    config.redact_pii,
+                    config.compact_vectors,
+                    config.max_cell_chars,
+                    redactor,
+                );
+                if was_vector {
+                    if let Some(flag) = compacted_vec_col_flags.get_mut(idx) {
+                        *flag = true;
+                    }
+                }
+                val
             };
 
             row_chars += estimate_json_chars(&sanitized) + 1;
@@ -185,6 +201,13 @@ pub fn format_columnar_result(
         rows.push(formatted_row);
     }
 
+    let compacted_vector_columns: Vec<String> = columns
+        .iter()
+        .zip(compacted_vec_col_flags.iter())
+        .filter(|&(_, &flag)| flag)
+        .map(|(name, _)| name.clone())
+        .collect();
+
     let prompt_injection_findings = if config.firewall.detect_prompt_injection {
         PromptInjectionScanner::new().sanitize_rows(&columns, &mut rows)
     } else {
@@ -201,25 +224,54 @@ pub fn format_columnar_result(
         estimated_tokens: used_chars.div_ceil(4),
         redacted_columns,
         prompt_injection_findings,
+        compacted_vector_columns,
     }
+}
+
+/// Detect a PostgreSQL `pgvector` text literal (`"[0.01,-0.23,...]"`) with at least 8 finite
+/// floating-point dimensions and return its dimensionality.
+pub fn detect_pgvector_dimensions(s: &str) -> Option<usize> {
+    let trimmed = s.trim();
+    if trimmed.len() < 17 || !trimmed.starts_with('[') || !trimmed.ends_with(']') {
+        return None;
+    }
+    let inner = &trimmed[1..trimmed.len() - 1];
+    let mut dims = 0usize;
+    for part in inner.split(',') {
+        let tok = part.trim();
+        if tok.is_empty() || !tok.parse::<f64>().map(|v| v.is_finite()).unwrap_or(false) {
+            return None;
+        }
+        dims += 1;
+    }
+    (dims >= 8).then_some(dims)
 }
 
 fn sanitize_cell(
     cell: Value,
     redact_pii: bool,
+    compact_vectors: bool,
     max_cell_chars: usize,
     redactor: &PiiRedactor,
-) -> Value {
+) -> (Value, bool) {
     match cell {
         Value::String(s) => {
+            if compact_vectors {
+                if let Some(dims) = detect_pgvector_dimensions(&s) {
+                    return (Value::String(format!("<vector({dims})>")), true);
+                }
+            }
             let cleaned = if redact_pii {
                 redactor.redact_text(&s)
             } else {
                 s
             };
-            Value::String(truncate_utf8(&cleaned, max_cell_chars))
+            (
+                Value::String(truncate_utf8(&cleaned, max_cell_chars)),
+                false,
+            )
         }
-        other => other,
+        other => (other, false),
     }
 }
 
@@ -281,5 +333,30 @@ mod tests {
         let note = out.rows[0][2].as_str().unwrap();
         assert!(!note.contains("bob@corp.io"));
         assert!(note.chars().count() <= 24);
+    }
+
+    #[test]
+    fn compacts_pgvector_embeddings_to_save_llm_tokens() {
+        let cfg = GuardConfig::default();
+        let redactor = PiiRedactor::new();
+        let vec_str = format!(
+            "[{}]",
+            (0..384)
+                .map(|i| format!("{:.4}", (i as f64) * 0.001))
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        let cols = vec![
+            "id".to_string(),
+            "embedding".to_string(),
+            "distance".to_string(),
+        ];
+        let rows = vec![vec![json!(1), json!(vec_str), json!("0.142")]];
+
+        let out = format_columnar_result(cols, rows, &cfg, &redactor);
+        assert_eq!(out.compacted_vector_columns, vec!["embedding"]);
+        assert_eq!(out.rows[0][1], json!("<vector(384)>"));
+        assert_eq!(out.rows[0][2], json!("0.142"));
+        assert!(out.estimated_tokens < 100);
     }
 }

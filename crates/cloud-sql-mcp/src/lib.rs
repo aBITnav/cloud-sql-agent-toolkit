@@ -6,6 +6,7 @@
 //! PII redaction, token-budgeted columnar JSON, and W3C `sqlcommenter` Query Insights tags).
 
 pub mod data_api;
+pub mod metrics;
 pub mod protocol;
 pub mod server;
 pub mod tools;
@@ -14,9 +15,11 @@ pub use data_api::{
     bind_named_params, bind_positional_params, DataApiBatchRequest, DataApiConfig,
     DataApiQueryRequest, EndpointCache, NamedEndpoint,
 };
+pub use metrics::McpMetrics;
 pub use protocol::{
-    JsonRpcError, JsonRpcRequest, JsonRpcResponse, McpCallResult, McpContent, McpToolDefinition,
-    MCP_PROTOCOL_VERSION,
+    JsonRpcError, JsonRpcRequest, JsonRpcResponse, McpCallResult, McpContent, McpPrompt,
+    McpPromptArgument, McpPromptMessage, McpResource, McpResourceContent, McpResourceTemplate,
+    McpToolDefinition, OAuthProtectedResourceMetadata, MCP_PROTOCOL_VERSION,
 };
 pub use server::McpServer;
 pub use tools::CloudSqlToolbox;

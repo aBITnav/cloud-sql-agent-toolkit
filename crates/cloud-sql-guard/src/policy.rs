@@ -127,6 +127,10 @@ pub struct GuardConfig {
     /// Automatically redact PII columns & patterns (emails, SSNs, JWTs, API tokens) before
     /// returning results to an LLM context window (default: `true`).
     pub redact_pii: bool,
+    /// Compact `pgvector` / embedding array cells (`[0.012,-0.045,...]`, >= 8 float dimensions)
+    /// into `<vector(N)>` summaries to prevent LLM context window blowups (default: `true`).
+    #[serde(default = "default_true_guard")]
+    pub compact_vectors: bool,
     /// Whether transactional `BEGIN ... ROLLBACK` dry-run validation (`dry_run_sql`) is enabled
     /// (default: `false`, opt-in).
     pub allow_dry_run: bool,
@@ -136,6 +140,10 @@ pub struct GuardConfig {
     /// indirect prompt-injection defense, and per-agent rate/row quotas).
     #[serde(default)]
     pub firewall: FirewallPolicy,
+}
+
+fn default_true_guard() -> bool {
+    true
 }
 
 impl Default for GuardConfig {
@@ -151,6 +159,7 @@ impl Default for GuardConfig {
             max_cell_chars: 256,
             max_output_tokens: 2_000,
             redact_pii: true,
+            compact_vectors: true,
             allow_dry_run: false,
             agent_context: None,
             firewall: FirewallPolicy::default(),
