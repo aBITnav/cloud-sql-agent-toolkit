@@ -17,6 +17,8 @@ fn cli_supports_direct_and_cargo_subcommand_invocation() {
         "diff",
         "insights",
         "pull-sample",
+        "emulator",
+        "branch",
     ] {
         assert!(stdout.contains(cmd), "missing subcommand '{cmd}' in --help");
     }

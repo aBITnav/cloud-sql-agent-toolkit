@@ -19,6 +19,10 @@ use crate::admin_api::{AdminApiClient, InstanceResource};
 #[cfg(feature = "gcp-adc")]
 use crate::auth::GcpAdcTokenProvider;
 use crate::auth::{ImpersonatedTokenProvider, TokenProvider};
+use crate::branch::{
+    create_branch, delete_branch, list_branches, prune_expired_branches, BranchCreateOptions,
+    BranchInfo, BranchPruneReport,
+};
 use crate::cache::{InstanceCache, InstanceMetadata};
 use crate::config::{
     AuthType, DialOptions, IpType, RefreshStrategy, CLOUD_SQL_SERVER_PORT,
@@ -198,6 +202,30 @@ impl Dialer {
     ) -> Result<BackupSafetyReport> {
         let parsed = self.resolve_target(instance).await?;
         check_backup_safety(self, &parsed, max_age).await
+    }
+
+    /// Create an ephemeral PITR Cloud SQL branch clone labeled with a TTL expiration.
+    pub async fn create_branch(&self, opts: &BranchCreateOptions) -> Result<BranchInfo> {
+        create_branch(self, opts).await
+    }
+
+    /// List all ephemeral Cloud SQL branches (`csql-branch` labeled instances) in `project`.
+    pub async fn list_branches(&self, project: &str) -> Result<Vec<BranchInfo>> {
+        list_branches(self, project).await
+    }
+
+    /// Delete an ephemeral Cloud SQL branch instance by name.
+    pub async fn delete_branch(&self, project: &str, instance_name: &str) -> Result<()> {
+        delete_branch(self, project, instance_name).await
+    }
+
+    /// Delete all expired ephemeral Cloud SQL branches in `project` (`dry_run = true` previews).
+    pub async fn prune_expired_branches(
+        &self,
+        project: &str,
+        dry_run: bool,
+    ) -> Result<BranchPruneReport> {
+        prune_expired_branches(self, project, dry_run).await
     }
 
     /// Resolve a target string that is either a canonical `project:region:instance` name or a

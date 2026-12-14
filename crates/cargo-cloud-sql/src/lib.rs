@@ -15,7 +15,9 @@ use cloud_sql_guard::{
 };
 use tokio::process::Command;
 
+pub mod emulator;
 pub mod sample;
+pub use emulator::{CloudSqlEmulator, EmulatorConfig, EmulatorEndpoints};
 pub use sample::{pull_sanitized_sample, PullSampleOptions, PullSampleReport};
 
 /// Target database wire protocol for `DATABASE_URL` construction.

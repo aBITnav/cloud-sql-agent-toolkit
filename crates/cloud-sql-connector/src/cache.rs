@@ -99,6 +99,15 @@ struct InstanceEntry {
     bg_task: Mutex<Option<JoinHandle<()>>>,
 }
 
+/// Compute an AWS-style Full-Jitter exponential backoff duration (`random(0..=min(cap, base * 2^attempt))`)
+/// to prevent thundering-herd reconnect storms during Cloud SQL maintenance or vertical scaling.
+pub fn compute_full_jitter_delay(attempt: u32, base_ms: u64, cap_ms: u64) -> Duration {
+    let shift = attempt.min(16);
+    let ceiling = base_ms.saturating_mul(1u64 << shift).min(cap_ms).max(1);
+    let ms = rand::thread_rng().gen_range(0..=ceiling);
+    Duration::from_millis(ms.max(50))
+}
+
 impl InstanceEntry {
     fn new(
         key: CacheKey,
@@ -250,15 +259,20 @@ impl InstanceEntry {
 
         let entry = Arc::clone(self);
         let handle = tokio::spawn(async move {
-            let mut backoff_secs: u64 = 1;
-            const MAX_BACKOFF_SECS: u64 = 60;
+            let mut failure_attempt: u32 = 0;
+            const BASE_BACKOFF_MS: u64 = 1_000;
+            const MAX_BACKOFF_MS: u64 = 60_000;
 
             loop {
                 let sleep_duration = {
                     let guard = entry.current.read().await;
                     match guard.as_ref() {
                         Some(meta) => meta.next_refresh_delay(entry.refresh_buffer),
-                        None => Duration::from_secs(backoff_secs),
+                        None => compute_full_jitter_delay(
+                            failure_attempt,
+                            BASE_BACKOFF_MS,
+                            MAX_BACKOFF_MS,
+                        ),
                     }
                 };
 
@@ -284,19 +298,22 @@ impl InstanceEntry {
 
                 match entry.force_refresh().await {
                     Ok(_) => {
-                        backoff_secs = 1;
+                        failure_attempt = 0;
                     }
                     Err(err) => {
-                        let jitter_ms: u64 = rand::thread_rng().gen_range(0..500);
-                        let wait =
-                            Duration::from_secs(backoff_secs) + Duration::from_millis(jitter_ms);
+                        let wait = compute_full_jitter_delay(
+                            failure_attempt,
+                            BASE_BACKOFF_MS,
+                            MAX_BACKOFF_MS,
+                        );
                         warn!(
                             instance = %entry.key.instance,
+                            attempt = failure_attempt,
                             error = %err,
                             retry_in = ?wait,
-                            "background refresh failed; backing off"
+                            "background refresh failed; applying full-jitter backoff"
                         );
-                        backoff_secs = (backoff_secs * 2).min(MAX_BACKOFF_SECS);
+                        failure_attempt = failure_attempt.saturating_add(1);
 
                         tokio::select! {
                             _ = shutdown_rx.changed() => {

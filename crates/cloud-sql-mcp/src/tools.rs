@@ -13,7 +13,10 @@ use cloud_sql_guard::{
 };
 use serde_json::{json, Value};
 
-use crate::protocol::{McpCallResult, McpToolDefinition};
+use crate::protocol::{
+    McpCallResult, McpContent, McpPrompt, McpPromptArgument, McpPromptMessage, McpResource,
+    McpResourceContent, McpResourceTemplate, McpToolDefinition,
+};
 
 #[derive(Debug)]
 enum GuardedBackend {
@@ -230,6 +233,47 @@ impl CloudSqlToolbox {
                         }
                     }),
                 },
+                McpToolDefinition {
+                    name: "vector_search".to_string(),
+                    description: "Safe pgvector / AlloyDB ScaNN nearest-neighbor similarity search (<=> cosine or <-> L2 distance) with automatic AI Firewall policy, PII redaction, and <vector(N)> token compaction.".to_string(),
+                    input_schema: json!({
+                        "type": "object",
+                        "properties": {
+                            "table": {
+                                "type": "string",
+                                "description": "Target table name (must satisfy FirewallPolicy)."
+                            },
+                            "vector_column": {
+                                "type": "string",
+                                "description": "Name of the pgvector embedding column."
+                            },
+                            "query_vector": {
+                                "type": "array",
+                                "items": { "type": "number" },
+                                "description": "Query embedding vector as a list of finite floats."
+                            },
+                            "select_columns": {
+                                "type": "array",
+                                "items": { "type": "string" },
+                                "description": "Non-vector columns to return alongside distance (defaults to ['id'])."
+                            },
+                            "metric": {
+                                "type": "string",
+                                "enum": ["cosine", "l2", "inner_product"],
+                                "description": "Distance metric (default: 'cosine' using <=>). "
+                            },
+                            "where_clause": {
+                                "type": "string",
+                                "description": "Optional SQL WHERE filter (e.g., tenant_id = 'acme')."
+                            },
+                            "limit": {
+                                "type": "integer",
+                                "description": "Maximum nearest neighbors to return (default: 10, max: 50)."
+                            }
+                        },
+                        "required": ["table", "vector_column", "query_vector"]
+                    }),
+                },
             ]);
 
             if backend.allow_dry_run() {
@@ -264,6 +308,7 @@ impl CloudSqlToolbox {
             "query_readonly" => self.handle_query_readonly(args).await,
             "lint_migration" => self.handle_lint_migration(args).await,
             "diagnose_performance" => self.handle_diagnose_performance(args).await,
+            "vector_search" => self.handle_vector_search(args).await,
             "dry_run_migration" => self.handle_dry_run(args).await,
             other => McpCallResult::json_err(&json!({
                 "error": format!("unknown tool '{other}'"),
@@ -473,6 +518,350 @@ impl CloudSqlToolbox {
         }
     }
 
+    async fn handle_vector_search(&self, args: &Value) -> McpCallResult {
+        let Some(table) = args.get("table").and_then(Value::as_str) else {
+            return McpCallResult::json_err(
+                &json!({ "error": "missing required argument 'table'" }),
+            );
+        };
+        let Some(vec_col) = args.get("vector_column").and_then(Value::as_str) else {
+            return McpCallResult::json_err(
+                &json!({ "error": "missing required argument 'vector_column'" }),
+            );
+        };
+        let Some(vec_arr) = args.get("query_vector").and_then(Value::as_array) else {
+            return McpCallResult::json_err(
+                &json!({ "error": "missing required array argument 'query_vector'" }),
+            );
+        };
+
+        if !is_safe_ident(table) || !is_safe_ident(vec_col) {
+            return McpCallResult::json_err(
+                &json!({ "error": "invalid table or vector_column identifier" }),
+            );
+        }
+        if vec_arr.is_empty() {
+            return McpCallResult::json_err(&json!({ "error": "query_vector cannot be empty" }));
+        }
+        let mut floats = Vec::with_capacity(vec_arr.len());
+        for v in vec_arr {
+            let Some(f) = v.as_f64().filter(|x| x.is_finite()) else {
+                return McpCallResult::json_err(
+                    &json!({ "error": "query_vector must contain only finite numbers" }),
+                );
+            };
+            floats.push(f.to_string());
+        }
+        let vec_literal = format!("[{}]", floats.join(","));
+
+        let select_cols: Vec<String> = match args.get("select_columns").and_then(Value::as_array) {
+            Some(arr) if !arr.is_empty() => {
+                let mut cols = Vec::with_capacity(arr.len());
+                for item in arr {
+                    let Some(name) = item.as_str().filter(|s| is_safe_ident(s)) else {
+                        return McpCallResult::json_err(
+                            &json!({ "error": "invalid identifier in select_columns" }),
+                        );
+                    };
+                    cols.push(name.to_string());
+                }
+                cols
+            }
+            _ => vec!["id".to_string()],
+        };
+
+        let op = match args
+            .get("metric")
+            .and_then(Value::as_str)
+            .unwrap_or("cosine")
+        {
+            "cosine" => "<=>",
+            "l2" => "<->",
+            "inner_product" => "<#>",
+            other => {
+                return McpCallResult::json_err(
+                    &json!({ "error": format!("unsupported metric '{other}'; use cosine, l2, or inner_product") }),
+                );
+            }
+        };
+
+        let limit = args
+            .get("limit")
+            .and_then(Value::as_u64)
+            .unwrap_or(10)
+            .clamp(1, 50);
+
+        let where_part = match args
+            .get("where_clause")
+            .and_then(Value::as_str)
+            .map(str::trim)
+        {
+            Some(w) if !w.is_empty() => format!(" WHERE {w}"),
+            _ => String::new(),
+        };
+
+        let sql = format!(
+            "SELECT {}, ({vec_col} {op} '{vec_literal}'::vector) AS distance FROM {table}{where_part} ORDER BY distance ASC LIMIT {limit}",
+            select_cols.join(", ")
+        );
+
+        match self.execute_readonly_sql(&sql).await {
+            Ok(result) => McpCallResult::json_ok(&result),
+            Err(err) => guard_err_to_mcp(err),
+        }
+    }
+
+    /// List static MCP Resources (`resources/list`).
+    pub fn list_resources(&self) -> Vec<McpResource> {
+        let mut resources = Vec::new();
+        if self.backend.is_some() {
+            resources.push(McpResource {
+                uri: "cloudsql://schema".to_string(),
+                name: "Cloud SQL Table Directory".to_string(),
+                description: "Compact table list with approximate row counts and sizes for progressive schema discovery.".to_string(),
+                mime_type: "application/json".to_string(),
+            });
+            resources.push(McpResource {
+                uri: "cloudsql://insights/summary".to_string(),
+                name: "Cloud SQL Query Insights & Index Advisor".to_string(),
+                description: "Live read-only snapshot of top slow queries, missing-index seq scans, unused indexes, bloat, and lock contention.".to_string(),
+                mime_type: "application/json".to_string(),
+            });
+            resources.push(McpResource {
+                uri: "cloudsql://doctor/report".to_string(),
+                name: "Cloud SQL Connectivity & Backup Doctor Report".to_string(),
+                description: "Structured CSQL_* connectivity, IAM flag, backup/PITR, and mTLS 1.3 diagnostics.".to_string(),
+                mime_type: "application/json".to_string(),
+            });
+        }
+        resources
+    }
+
+    /// List parameterized MCP Resource Templates (`resources/templates/list`).
+    pub fn list_resource_templates(&self) -> Vec<McpResourceTemplate> {
+        if self.backend.is_some() {
+            vec![McpResourceTemplate {
+                uri_template: "cloudsql://table/{schema}/{table}".to_string(),
+                name: "Cloud SQL Table Schema".to_string(),
+                description: "Columns, data types, nullability, defaults, and indexes for a specific (schema, table).".to_string(),
+                mime_type: "application/json".to_string(),
+            }]
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// Resolve an MCP Resource URI (`resources/read`).
+    pub async fn read_resource(
+        &self,
+        uri: &str,
+    ) -> std::result::Result<McpResourceContent, String> {
+        let Some(backend) = &self.backend else {
+            return Err("no database instance configured on toolbox".to_string());
+        };
+
+        if uri == "cloudsql://schema" {
+            let tables = match backend.as_ref() {
+                GuardedBackend::Postgres(e) => e.list_tables(None).await,
+                GuardedBackend::Mysql(e) => e.list_tables(None).await,
+            }
+            .map_err(|e| e.to_string())?;
+            return Ok(McpResourceContent {
+                uri: uri.to_string(),
+                mime_type: "application/json".to_string(),
+                text: serde_json::to_string_pretty(&json!({ "tables": tables }))
+                    .unwrap_or_default(),
+            });
+        }
+
+        if uri == "cloudsql://insights/summary" {
+            let report = match backend.as_ref() {
+                GuardedBackend::Postgres(e) => e
+                    .collect_insights(&InsightsConfig::default())
+                    .await
+                    .map_err(|e| e.to_string())?,
+                GuardedBackend::Mysql(_) => {
+                    return Err("insights resource currently supports PostgreSQL".to_string());
+                }
+            };
+            return Ok(McpResourceContent {
+                uri: uri.to_string(),
+                mime_type: "application/json".to_string(),
+                text: serde_json::to_string_pretty(&report).unwrap_or_default(),
+            });
+        }
+
+        if uri == "cloudsql://doctor/report" {
+            let report = self
+                .dialer
+                .diagnose(backend.instance(), &DiagOptions::default())
+                .await;
+            return Ok(McpResourceContent {
+                uri: uri.to_string(),
+                mime_type: "application/json".to_string(),
+                text: serde_json::to_string_pretty(&report).unwrap_or_default(),
+            });
+        }
+
+        if let Some(rest) = uri.strip_prefix("cloudsql://table/") {
+            let Some((schema, table)) = rest.split_once('/') else {
+                return Err(format!(
+                    "invalid table resource URI '{uri}'; expected cloudsql://table/{{schema}}/{{table}}"
+                ));
+            };
+            let desc = match backend.as_ref() {
+                GuardedBackend::Postgres(e) => e.describe_table(schema, table).await,
+                GuardedBackend::Mysql(e) => e.describe_table(Some(schema), table).await,
+            }
+            .map_err(|e| e.to_string())?;
+            return Ok(McpResourceContent {
+                uri: uri.to_string(),
+                mime_type: "application/json".to_string(),
+                text: serde_json::to_string_pretty(&desc).unwrap_or_default(),
+            });
+        }
+
+        Err(format!("unknown resource URI '{uri}'"))
+    }
+
+    /// List reusable MCP Prompt templates (`prompts/list`).
+    pub fn list_prompts(&self) -> Vec<McpPrompt> {
+        vec![
+            McpPrompt {
+                name: "optimize_slow_queries".to_string(),
+                description: "Inspect live Cloud SQL Query Insights, explain top slow queries, and draft zero-downtime CREATE INDEX CONCURRENTLY migrations.".to_string(),
+                arguments: vec![McpPromptArgument {
+                    name: "min_seq_scans".to_string(),
+                    description: "Minimum sequential scan threshold (default: 50).".to_string(),
+                    required: false,
+                }],
+            },
+            McpPrompt {
+                name: "lint_migration".to_string(),
+                description: "Analyze a SQL migration script against live Cloud SQL table row counts for production lock hazards and propose zero-downtime rewrites.".to_string(),
+                arguments: vec![McpPromptArgument {
+                    name: "sql".to_string(),
+                    description: "Migration SQL to audit.".to_string(),
+                    required: true,
+                }],
+            },
+            McpPrompt {
+                name: "audit_pii_exposure".to_string(),
+                description: "Discover tables and inspect column schemas to flag PII columns and recommend FirewallPolicy allowlists/tenant scoping.".to_string(),
+                arguments: vec![McpPromptArgument {
+                    name: "table".to_string(),
+                    description: "Optional specific table to audit (omit to scan all tables).".to_string(),
+                    required: false,
+                }],
+            },
+            McpPrompt {
+                name: "generate_sqlx_query".to_string(),
+                description: "Inspect table schema and indexes, verify the query plan with EXPLAIN, and produce a type-safe Rust sqlx::query! snippet.".to_string(),
+                arguments: vec![
+                    McpPromptArgument {
+                        name: "table".to_string(),
+                        description: "Primary target table.".to_string(),
+                        required: true,
+                    },
+                    McpPromptArgument {
+                        name: "goal".to_string(),
+                        description: "What the query should fetch or aggregate.".to_string(),
+                        required: true,
+                    },
+                ],
+            },
+        ]
+    }
+
+    /// Render a reusable MCP Prompt template (`prompts/get`).
+    pub fn get_prompt(
+        &self,
+        name: &str,
+        args: &Value,
+    ) -> std::result::Result<(String, Vec<McpPromptMessage>), String> {
+        match name {
+            "optimize_slow_queries" => {
+                let min_scans = args
+                    .get("min_seq_scans")
+                    .and_then(|v| {
+                        v.as_str()
+                            .map(str::to_string)
+                            .or_else(|| v.as_i64().map(|n| n.to_string()))
+                    })
+                    .unwrap_or_else(|| "50".to_string());
+                let text = format!(
+                    "1. Call `diagnose_performance` with `min_seq_scans={min_scans}`.\n\
+                     2. For each missing-index candidate or slow query, call `describe_table` and `explain_query`.\n\
+                     3. Propose zero-downtime `CREATE INDEX CONCURRENTLY` or `DROP INDEX CONCURRENTLY` SQL and verify it via `lint_migration`."
+                );
+                Ok((
+                    "Optimize slow Cloud SQL queries safely".to_string(),
+                    vec![McpPromptMessage {
+                        role: "user".to_string(),
+                        content: McpContent::Text { text },
+                    }],
+                ))
+            }
+            "lint_migration" => {
+                let sql = args
+                    .get("sql")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "missing required argument 'sql'".to_string())?;
+                let text = format!(
+                    "Run `lint_migration` on the following SQL against live Cloud SQL table row counts, explain every lock/rewrite risk, and rewrite it using zero-downtime expand-and-contract / CONCURRENTLY / NOT VALID patterns:\n\n```sql\n{sql}\n```"
+                );
+                Ok((
+                    "Lint SQL migration for zero-downtime safety".to_string(),
+                    vec![McpPromptMessage {
+                        role: "user".to_string(),
+                        content: McpContent::Text { text },
+                    }],
+                ))
+            }
+            "audit_pii_exposure" => {
+                let scope = args
+                    .get("table")
+                    .and_then(Value::as_str)
+                    .map(|t| format!("table '{t}'"))
+                    .unwrap_or_else(|| "all tables returned by `list_tables`".to_string());
+                let text = format!(
+                    "Inspect {scope} using `list_tables` and `describe_table`. Identify all PII/secret columns, confirm whether a `tenant_id` column exists, and generate a least-privilege `firewall-policy.json` for `cloud-sql-mcp`."
+                );
+                Ok((
+                    "Audit database schema for PII exposure".to_string(),
+                    vec![McpPromptMessage {
+                        role: "user".to_string(),
+                        content: McpContent::Text { text },
+                    }],
+                ))
+            }
+            "generate_sqlx_query" => {
+                let table = args
+                    .get("table")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "missing required argument 'table'".to_string())?;
+                let goal = args
+                    .get("goal")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "missing required argument 'goal'".to_string())?;
+                let text = format!(
+                    "1. Call `describe_table` on '{table}' to inspect exact column types and indexes.\n\
+                     2. Draft a parameterized PostgreSQL query that satisfies: {goal}.\n\
+                     3. Validate the query plan via `explain_query` (ensuring index usage).\n\
+                     4. Output a complete Rust `sqlx::query!` example compatible with `cloud-sql-sqlx` and `cargo cloud-sql prepare`."
+                );
+                Ok((
+                    format!("Generate verified Rust sqlx query for {table}"),
+                    vec![McpPromptMessage {
+                        role: "user".to_string(),
+                        content: McpContent::Text { text },
+                    }],
+                ))
+            }
+            other => Err(format!("unknown prompt '{other}'")),
+        }
+    }
+
     async fn handle_dry_run(&self, args: &Value) -> McpCallResult {
         let Some(backend) = &self.backend else {
             return McpCallResult::json_err(&json!({ "error": "no database instance configured" }));
@@ -548,4 +937,12 @@ fn guard_err_to_mcp(err: GuardError) -> McpCallResult {
             "message": other.to_string(),
         })),
     }
+}
+
+fn is_safe_ident(ident: &str) -> bool {
+    !ident.is_empty()
+        && ident.len() <= 128
+        && ident
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.')
 }

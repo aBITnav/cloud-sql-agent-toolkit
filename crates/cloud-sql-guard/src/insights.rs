@@ -156,6 +156,38 @@ pub struct InsightRecommendation {
     pub suggested_sql: Option<String>,
 }
 
+/// Vector (`pgvector` / AlloyDB ScaNN) column metadata inspected by the Vector Index Advisor.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VectorColumnStat {
+    /// Schema name.
+    pub schema: String,
+    /// Table name.
+    pub table: String,
+    /// Vector column name.
+    pub column: String,
+    /// Vector dimensionality (e.g., `768`, `1536`) if declared.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dimensions: Option<u32>,
+    /// Approximate live rows in the table.
+    pub live_rows: i64,
+    /// Whether an HNSW, IVFFlat, or AlloyDB ScaNN index already covers this column.
+    pub has_vector_index: bool,
+    /// Existing vector index method (`hnsw`, `ivfflat`, `scann`), if any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub index_method: Option<String>,
+}
+
+/// Finding emitted when a `pgvector` column lacks an ANN index (HNSW / ScaNN).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VectorIndexFinding {
+    /// Qualified `schema.table.column`.
+    pub target: String,
+    /// Live rows subject to exact KNN full scans.
+    pub live_rows: i64,
+    /// Recommended zero-downtime `CREATE INDEX CONCURRENTLY ... USING hnsw` statement.
+    pub suggested_sql: String,
+}
+
 /// Complete Query Insights & Index Advisor report.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InsightsReport {
@@ -173,6 +205,9 @@ pub struct InsightsReport {
     /// Tables with high dead-tuple bloat ratios.
     #[serde(default)]
     pub bloated_tables: Vec<BloatFinding>,
+    /// `pgvector` / ScaNN columns missing an approximate nearest-neighbor (ANN) index.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unindexed_vector_columns: Vec<VectorIndexFinding>,
     /// Live backend connection & lock wait summary.
     pub activity: ActivitySummary,
     /// Prioritized optimization recommendations ready for humans or coding agents.
@@ -181,6 +216,44 @@ pub struct InsightsReport {
     /// Non-fatal telemetry collection warnings (e.g., `pg_stat_statements` not enabled).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
+}
+
+/// Analyze `pgvector` / ScaNN column stats and attach findings + recommendations to an
+/// [`InsightsReport`].
+pub fn attach_vector_index_advice(report: &mut InsightsReport, vector_cols: &[VectorColumnStat]) {
+    for vc in vector_cols {
+        if !vc.has_vector_index && vc.live_rows >= 500 {
+            let fq = format!("{}.{}.{}", vc.schema, vc.table, vc.column);
+            let sql = format!(
+                "CREATE INDEX CONCURRENTLY idx_{}_{}_hnsw ON {}.{} USING hnsw ({} vector_cosine_ops);",
+                vc.table, vc.column, vc.schema, vc.table, vc.column
+            );
+            report.unindexed_vector_columns.push(VectorIndexFinding {
+                target: fq.clone(),
+                live_rows: vc.live_rows,
+                suggested_sql: sql.clone(),
+            });
+            report.recommendations.push(InsightRecommendation {
+                severity: if vc.live_rows >= 10_000 {
+                    "high".to_string()
+                } else {
+                    "medium".to_string()
+                },
+                category: "VECTOR_INDEX".to_string(),
+                target: fq,
+                message: format!(
+                    "pgvector column '{}.{}' (~{} rows{}) has no HNSW/IVFFlat/ScaNN index; KNN similarity searches will perform exact sequential scans.",
+                    vc.table,
+                    vc.column,
+                    vc.live_rows,
+                    vc.dimensions
+                        .map(|d| format!(", {d} dims"))
+                        .unwrap_or_default()
+                ),
+                suggested_sql: Some(sql),
+            });
+        }
+    }
 }
 
 /// Analyze collected Cloud SQL telemetry into prioritized index, vacuum, lock, and query
@@ -347,6 +420,7 @@ pub fn analyze_insights(
         missing_index_candidates,
         unused_indexes,
         bloated_tables,
+        unindexed_vector_columns: Vec::new(),
         activity,
         recommendations,
         warnings,

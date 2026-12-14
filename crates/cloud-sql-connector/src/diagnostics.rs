@@ -236,6 +236,39 @@ pub async fn run_diagnostics(
                 remediation: None,
             });
 
+            // Managed Connection Pooling (PgBouncer transaction-mode) check
+            let managed_pooling = resource
+                .settings
+                .as_ref()
+                .and_then(|s| s.connection_pool_config.as_ref())
+                .map(|c| c.connection_pooling_enabled)
+                .unwrap_or(false);
+            if managed_pooling {
+                checks.push(DiagnosticCheck {
+                    id: "managed_connection_pooling".to_string(),
+                    title: "Managed Connection Pooling (PgBouncer)".to_string(),
+                    status: CheckStatus::Warn,
+                    detail: "Managed Connection Pooling is ENABLED on this instance; Rust sqlx/SeaORM pools must disable server-side prepared statements in transaction-pooling mode.".to_string(),
+                    remediation: Some(Remediation {
+                        summary: "Use `.managed_pool_defaults()` on CloudSqlPgPool / CloudSqlSeaOrmConnection (sets `statement_cache_capacity(0)`) and avoid session-scoped temp tables or advisory locks.".to_string(),
+                        command: None,
+                        docs_url: Some(
+                            "https://cloud.google.com/sql/docs/postgres/managed-connection-pooling"
+                                .to_string(),
+                        ),
+                    }),
+                });
+            } else {
+                checks.push(DiagnosticCheck {
+                    id: "managed_connection_pooling".to_string(),
+                    title: "Managed Connection Pooling (PgBouncer)".to_string(),
+                    status: CheckStatus::Pass,
+                    detail: "Direct database connections active (prepared statements supported)."
+                        .to_string(),
+                    remediation: None,
+                });
+            }
+
             // IAM authentication database flag check
             if iam_enabled {
                 let flag_name = if database_version

@@ -2,7 +2,27 @@
 
 All notable changes to `cloud-sql-rust-connector` are documented in this file.
 
-## [Unreleased] — Phase 3 & 4, AI Database Firewall, Migration Linter, Query Insights, HTTP Data API & SQLite E2E Suite
+## [Unreleased] — Full MCP Spec (Resources/Prompts/OAuth 2.1), pgvector, Offline Emulator, R/W Splitting, PITR Branching, AlloyDB & Prometheus Metrics
+
+### Added
+- **Full MCP Spec Completeness & `pgvector` AI Guardrails (`cloud-sql-mcp`, `cloud-sql-guard`)**:
+  - Added MCP **Resources** (`resources/list`, `resources/templates/list`, `resources/read`: `cloudsql://schema`, `cloudsql://table/{schema}/{table}`, `cloudsql://insights/summary`, `cloudsql://doctor/report`).
+  - Added MCP **Prompts** (`prompts/list`, `prompts/get`: `optimize_slow_queries`, `lint_migration`, `audit_pii_exposure`, `generate_sqlx_query`).
+  - Added RFC 9728 **OAuth 2.1 Protected Resource Metadata** (`GET /.well-known/oauth-protected-resource`, `--oauth-resource-url`, `--oauth-issuers`).
+  - Added `vector_search` MCP tool (10 MCP tools total), automatic **`pgvector` embedding token compaction** (`<vector(N)>` in `ColumnarResult`), and **Vector Index Advisor** (`attach_vector_index_advice` recommending `CREATE INDEX CONCURRENTLY ... USING hnsw`).
+- **Standalone Offline Cloud SQL Emulator (`cargo-cloud-sql::emulator` + `cargo cloud-sql emulator`)**:
+  - In-process cryptographic Cloud SQL Admin API v1beta4 + real mTLS 1.3 SQLite PostgreSQL v3 emulator (`CloudSqlEmulator::start`) for zero-credential, zero-Docker offline dev and CI integration testing.
+- **Managed Connection Pooling, Full-Jitter Backoff & Transparent Read/Write Splitting**:
+  - Added `.managed_pool_defaults()` (`statement_cache_capacity(0)` for PgBouncer transaction-mode safety) to `CloudSqlPgPool` and `CloudSqlSeaOrmConnection`, plus `managed_connection_pooling` detection in `dialer.diagnose()`.
+  - Upgraded `InstanceCache` background refresh to AWS-style **Full-Jitter** exponential backoff (`compute_full_jitter_delay`) to prevent thundering-herd storms.
+  - Added `ReadWriteRouter` (`cloud-sql-guard::rw_router`) with AST-based read/write splitting, **Read-Your-Own-Writes** session stickiness, and a **Replica-Lag Circuit Breaker**.
+- **Neon-Style Ephemeral PITR Database Branching (`cloud-sql-connector::branch` + `cargo cloud-sql branch`)**:
+  - Added `create_branch`, `list_branches`, `delete_branch`, and `prune_expired_branches` wrapping public Cloud SQL Admin API `instances.clone`/`patch`/`delete` with TTL labels (`csql-branch`, `csql-expires-at`) and CLI subcommands `branch create | ls | delete | prune`.
+- **Google Cloud AlloyDB Provider & Prometheus `/metrics` (`cloud-sql-connector::alloydb`, `cloud-sql-mcp::metrics`)**:
+  - Added native `AlloyDbDialer` (`AlloyDbInstanceUri`, `GET /v1/{instance}/connectionInfo`, `POST /v1/{cluster}:generateClientCertificate`) supporting direct port `5433` and Managed Connection Pooling port `6432`.
+  - Added `GET /metrics` Prometheus text exposition (`0.0.4`) tracking MCP requests, tool calls, resource reads, prompt gets, Data API requests, endpoint cache hits/misses, auth 401s, firewall denials, prompt injections neutralized, and cumulative latency.
+
+## [0.4.0] — Phase 3 & 4, AI Database Firewall, Migration Linter, Query Insights, HTTP Data API & SQLite E2E Suite
 
 ### Added
 - **AI Database Firewall (`cloud-sql-guard::firewall` + `cloud-sql-mcp`)**:

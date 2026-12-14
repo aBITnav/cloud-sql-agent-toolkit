@@ -167,6 +167,25 @@ impl CloudSqlPgPoolBuilder {
         self
     }
 
+    /// Apply safe settings for **Cloud SQL / AlloyDB Managed Connection Pooling (PgBouncer
+    /// transaction-pooling mode)**:
+    /// - Sets `statement_cache_capacity(0)` on `PgConnectOptions` so `sqlx` never hits
+    ///   `prepared statement "__sqlx_1" already exists` protocol errors across pooled backends.
+    /// - Enables `test_before_acquire(true)` + Cloud Run connection lifetime bounds (50 min).
+    pub fn managed_pool_defaults(mut self) -> Self {
+        self = self.cloud_run_defaults();
+        self.pool_options = self.pool_options.test_before_acquire(true);
+        let prev = self.connect_options_hook.take();
+        self.connect_options_hook = Some(Box::new(move |opts| {
+            let opts = match prev {
+                Some(hook) => hook(opts),
+                None => opts,
+            };
+            opts.statement_cache_capacity(0)
+        }));
+        self
+    }
+
     /// Lock every PostgreSQL session in this pool to Cloud SQL's irreversible engine-level
     /// read-only mode (`cloudsql_session_read_only=locked`) with defensive statement & lock
     /// timeouts. Ideal for AI agents and MCP servers.

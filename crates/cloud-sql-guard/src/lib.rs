@@ -28,11 +28,12 @@ pub mod migration_lint;
 #[cfg(feature = "mysql")]
 pub mod mysql_executor;
 pub mod policy;
+pub mod rw_router;
 pub mod schema_diff;
 pub mod telemetry;
 
 pub use ast::{classify_sql, validate_readonly_sql, SqlClassification};
-pub use budget::{format_columnar_result, ColumnarResult, PiiRedactor};
+pub use budget::{detect_pgvector_dimensions, format_columnar_result, ColumnarResult, PiiRedactor};
 pub use error::{GuardError, Result};
 pub use executor::{
     ColumnInfo, DryRunResult, GuardedQueryResult, IndexInfo, SafePgExecutor, TableSchema,
@@ -44,9 +45,10 @@ pub use firewall::{
     InMemoryAuditSink, InjectionFinding, JsonlFileAuditSink, PromptInjectionScanner, TableRef,
 };
 pub use insights::{
-    analyze_insights, format_insights_human, ActivitySummary, BloatFinding, IndexStatRow,
-    InsightRecommendation, InsightsConfig, InsightsReport, MissingIndexCandidate, SlowQueryDigest,
-    TableStatRow, UnusedIndexFinding,
+    analyze_insights, attach_vector_index_advice, format_insights_human, ActivitySummary,
+    BloatFinding, IndexStatRow, InsightRecommendation, InsightsConfig, InsightsReport,
+    MissingIndexCandidate, SlowQueryDigest, TableStatRow, UnusedIndexFinding, VectorColumnStat,
+    VectorIndexFinding,
 };
 pub use migration_lint::{
     format_lint_report_human, lint_migration_sql, LintFinding, LintSeverity, MigrationLintOptions,
@@ -55,6 +57,7 @@ pub use migration_lint::{
 #[cfg(feature = "mysql")]
 pub use mysql_executor::{evaluate_mysql_explain_json, SafeMySqlExecutor};
 pub use policy::{GuardConfig, SessionPolicy, SqlDialectKind};
+pub use rw_router::{ReadWriteRouter, RouteDecision, RouteRole, RwRouterConfig};
 pub use schema_diff::{
     diff_schemas, format_schema_diff_human, ColumnChange, SchemaDiffReport, SchemaSnapshot,
     TableDiff,

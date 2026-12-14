@@ -4,11 +4,11 @@ use std::process::ExitCode;
 use cargo_cloud_sql::{
     build_child_env, execute_doctor, execute_guarded_command, execute_insights, execute_lint_path,
     execute_list_instances, execute_schema_diff, format_doctor_human, parse_human_duration,
-    pull_sanitized_sample, ConnectionEnvSpec, EngineKind, PullSampleOptions, RunCommandOptions,
-    RunOutcome,
+    pull_sanitized_sample, CloudSqlEmulator, ConnectionEnvSpec, EmulatorConfig, EngineKind,
+    PullSampleOptions, RunCommandOptions, RunOutcome,
 };
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use cloud_sql_connector::{DialOptions, Dialer, IpType, RefreshStrategy};
+use cloud_sql_connector::{BranchCreateOptions, DialOptions, Dialer, IpType, RefreshStrategy};
 use cloud_sql_guard::{
     format_insights_human, format_lint_report_human, format_schema_diff_human, InsightsConfig,
     SafePgExecutor, SqlDialectKind,
@@ -102,6 +102,13 @@ enum Commands {
 
     /// Pull a bounded, PII-redacted local SQLite/JSON sample snapshot from Cloud SQL over mTLS.
     PullSample(PullSampleArgs),
+
+    /// Start a standalone offline Google Cloud SQL Emulator (Admin API + mTLS 1.3 + SQLite) for
+    /// zero-credential local dev and CI integration testing.
+    Emulator(EmulatorArgs),
+
+    /// Manage Neon-style ephemeral PITR Cloud SQL database branches (create, ls, delete, prune).
+    Branch(BranchArgs),
 }
 
 #[derive(Debug, Args)]
@@ -368,6 +375,89 @@ struct PullSampleArgs {
     /// Emit structured JSON summary to stdout.
     #[arg(long, default_value_t = false)]
     json: bool,
+}
+
+#[derive(Debug, Args)]
+struct EmulatorArgs {
+    /// Emulated Cloud SQL instance connection name (`project:region:instance`).
+    #[arg(short, long, default_value = "local-dev:us-central1:emulator-pg")]
+    instance: String,
+
+    /// Optional persistent SQLite database file path (omit for in-memory SQLite).
+    #[arg(long)]
+    sqlite: Option<PathBuf>,
+
+    /// Optional SQL initialization file executed on emulator startup.
+    #[arg(long)]
+    init_sql: Option<PathBuf>,
+
+    /// Local Admin API HTTP port (0 picks a free port).
+    #[arg(long, default_value_t = 0)]
+    admin_port: u16,
+
+    /// Local mTLS 1.3 proxy port (0 picks a free port; set 3307 for default Cloud SQL port).
+    #[arg(long, default_value_t = 0)]
+    proxy_port: u16,
+
+    /// Advertise Managed Connection Pooling enabled in emulator metadata.
+    #[arg(long, default_value_t = false)]
+    managed_pooling: bool,
+}
+
+#[derive(Debug, Args)]
+struct BranchArgs {
+    #[command(subcommand)]
+    action: BranchAction,
+}
+
+#[derive(Debug, Subcommand)]
+enum BranchAction {
+    /// Create an ephemeral PITR clone branch with automatic TTL expiration labels.
+    Create {
+        /// Branch slug (e.g., pr-142).
+        name: String,
+        /// Source Cloud SQL instance connection name (`project:region:instance`).
+        #[arg(long, env = "CLOUDSQL_INSTANCE")]
+        from: String,
+        /// Branch TTL before `branch prune` deletes it (e.g., 24h, 6h, 7d).
+        #[arg(long, default_value = "24h")]
+        ttl: String,
+        /// Optional RFC 3339 point-in-time timestamp for historical PITR clone.
+        #[arg(long)]
+        point_in_time: Option<String>,
+        /// Emit structured JSON output.
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// List ephemeral Cloud SQL branches in a GCP project.
+    Ls {
+        /// GCP project ID.
+        #[arg(short, long, env = "GOOGLE_CLOUD_PROJECT")]
+        project: String,
+        /// Emit structured JSON output.
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Delete an ephemeral Cloud SQL branch instance.
+    Delete {
+        /// Branch instance name to delete.
+        instance_name: String,
+        /// GCP project ID.
+        #[arg(short, long, env = "GOOGLE_CLOUD_PROJECT")]
+        project: String,
+    },
+    /// Delete all expired ephemeral Cloud SQL branches in a GCP project.
+    Prune {
+        /// GCP project ID.
+        #[arg(short, long, env = "GOOGLE_CLOUD_PROJECT")]
+        project: String,
+        /// Preview expired branches without deleting.
+        #[arg(long, default_value_t = false)]
+        dry_run: bool,
+        /// Emit structured JSON output.
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
 }
 
 async fn build_dialer(
@@ -795,6 +885,133 @@ async fn run_cli(cli: &Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                     println!("  JSON output: {p}");
                 }
             }
+            Ok(ExitCode::SUCCESS)
+        }
+
+        Commands::Emulator(args) => {
+            let init_sql = match &args.init_sql {
+                Some(path) => Some(std::fs::read_to_string(path)?),
+                None => None,
+            };
+            let emulator = CloudSqlEmulator::start(EmulatorConfig {
+                instance: args.instance.clone(),
+                sqlite_path: args.sqlite.clone(),
+                init_sql,
+                admin_port: args.admin_port,
+                proxy_port: args.proxy_port,
+                managed_pooling_enabled: args.managed_pooling,
+            })
+            .await?;
+
+            let ep = emulator.endpoints();
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "status": "ready",
+                    "instance": ep.instance,
+                    "admin_api_url": ep.admin_api_url,
+                    "server_port": ep.server_port,
+                    "env": {
+                        "CLOUDSQL_INSTANCE": ep.instance,
+                        "CLOUDSQL_ADMIN_API_URL": ep.admin_api_url,
+                        "CLOUDSQL_SERVER_PORT": ep.server_port.to_string(),
+                    }
+                }))?
+            );
+
+            tokio::signal::ctrl_c().await?;
+            emulator.shutdown().await;
+            Ok(ExitCode::SUCCESS)
+        }
+
+        Commands::Branch(args) => {
+            let dialer = build_dialer(cli, false, IpType::Public, RefreshStrategy::Lazy).await?;
+            match &args.action {
+                BranchAction::Create {
+                    name,
+                    from,
+                    ttl,
+                    point_in_time,
+                    json: as_json,
+                } => {
+                    let ttl_dur = parse_human_duration(ttl)?;
+                    let info = dialer
+                        .create_branch(&BranchCreateOptions {
+                            source_instance: from.clone(),
+                            branch_name: name.clone(),
+                            ttl: ttl_dur,
+                            point_in_time: point_in_time.clone(),
+                        })
+                        .await?;
+                    if *as_json {
+                        println!("{}", serde_json::to_string_pretty(&info)?);
+                    } else {
+                        println!(
+                            "Created ephemeral branch '{}' -> {} (expires: {})",
+                            info.branch_name,
+                            info.connection_name,
+                            info.expires_at
+                                .map(|t| t.to_rfc3339())
+                                .unwrap_or_else(|| "none".to_string())
+                        );
+                    }
+                }
+                BranchAction::Ls {
+                    project,
+                    json: as_json,
+                } => {
+                    let branches = dialer.list_branches(project).await?;
+                    if *as_json {
+                        println!("{}", serde_json::to_string_pretty(&branches)?);
+                    } else if branches.is_empty() {
+                        println!("No ephemeral Cloud SQL branches found in project '{project}'.");
+                    } else {
+                        println!(
+                            "{:<20} {:<36} {:<10} EXPIRES",
+                            "BRANCH", "INSTANCE", "EXPIRED"
+                        );
+                        for b in &branches {
+                            println!(
+                                "{:<20} {:<36} {:<10} {}",
+                                b.branch_name,
+                                b.instance_name,
+                                b.is_expired,
+                                b.expires_at
+                                    .map(|t| t.to_rfc3339())
+                                    .unwrap_or_else(|| "-".to_string())
+                            );
+                        }
+                    }
+                }
+                BranchAction::Delete {
+                    instance_name,
+                    project,
+                } => {
+                    dialer.delete_branch(project, instance_name).await?;
+                    println!("Deleted branch instance '{instance_name}' in project '{project}'.");
+                }
+                BranchAction::Prune {
+                    project,
+                    dry_run,
+                    json: as_json,
+                } => {
+                    let report = dialer.prune_expired_branches(project, *dry_run).await?;
+                    if *as_json {
+                        println!("{}", serde_json::to_string_pretty(&report)?);
+                    } else {
+                        println!(
+                            "Prune ({}): {} expired branch(es), {} active kept.",
+                            if report.dry_run { "dry-run" } else { "applied" },
+                            report.pruned.len(),
+                            report.kept.len()
+                        );
+                        for b in &report.pruned {
+                            println!("  - {} ({})", b.instance_name, b.branch_name);
+                        }
+                    }
+                }
+            }
+            dialer.close().await;
             Ok(ExitCode::SUCCESS)
         }
     }

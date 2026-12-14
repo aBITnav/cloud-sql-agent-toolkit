@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
@@ -24,7 +24,10 @@ use crate::data_api::{
     bind_named_params, bind_positional_params, endpoints_catalog_json, DataApiBatchRequest,
     DataApiConfig, DataApiQueryRequest, EndpointCache,
 };
-use crate::protocol::{JsonRpcRequest, JsonRpcResponse, MCP_PROTOCOL_VERSION};
+use crate::metrics::McpMetrics;
+use crate::protocol::{
+    JsonRpcRequest, JsonRpcResponse, OAuthProtectedResourceMetadata, MCP_PROTOCOL_VERSION,
+};
 use crate::tools::CloudSqlToolbox;
 
 /// Model Context Protocol server exposing [`CloudSqlToolbox`] over `stdio` or Streamable HTTP.
@@ -36,6 +39,8 @@ pub struct McpServer {
     http_auth_token: Option<Arc<String>>,
     data_api: Arc<DataApiConfig>,
     endpoint_cache: EndpointCache,
+    oauth_metadata: Option<Arc<OAuthProtectedResourceMetadata>>,
+    metrics: McpMetrics,
 }
 
 impl McpServer {
@@ -48,6 +53,8 @@ impl McpServer {
             http_auth_token: None,
             data_api: Arc::new(DataApiConfig::default()),
             endpoint_cache: EndpointCache::new(),
+            oauth_metadata: None,
+            metrics: McpMetrics::new(),
         }
     }
 
@@ -56,6 +63,18 @@ impl McpServer {
     pub fn with_data_api(mut self, config: DataApiConfig) -> Self {
         self.data_api = Arc::new(config);
         self
+    }
+
+    /// Advertise RFC 9728 OAuth 2.1 Protected Resource Metadata on
+    /// `GET /.well-known/oauth-protected-resource`.
+    pub fn with_oauth_metadata(mut self, metadata: OAuthProtectedResourceMetadata) -> Self {
+        self.oauth_metadata = Some(Arc::new(metadata));
+        self
+    }
+
+    /// Access the live [`McpMetrics`] Prometheus counter registry.
+    pub fn metrics(&self) -> &McpMetrics {
+        &self.metrics
     }
 
     /// Require `Authorization: Bearer <token>` on `POST /mcp` when serving Streamable HTTP
@@ -77,6 +96,7 @@ impl McpServer {
     /// Returns `None` for JSON-RPC notifications (frames without an `id`).
     pub async fn handle_request(&self, req: JsonRpcRequest) -> Option<JsonRpcResponse> {
         let id = req.id?;
+        self.metrics.inc_mcp_request();
 
         if req.jsonrpc != "2.0" {
             return Some(JsonRpcResponse::err(
@@ -93,13 +113,15 @@ impl McpServer {
                 json!({
                     "protocolVersion": MCP_PROTOCOL_VERSION,
                     "capabilities": {
-                        "tools": { "listChanged": false }
+                        "tools": { "listChanged": false },
+                        "resources": { "subscribe": false, "listChanged": false },
+                        "prompts": { "listChanged": false }
                     },
                     "serverInfo": {
                         "name": self.name,
                         "version": self.version
                     },
-                    "instructions": "Use list_tables and describe_table for progressive schema discovery before querying. Use explain_query or query_readonly for safe, engine-locked read-only SQL execution against Google Cloud SQL."
+                    "instructions": "Use MCP resources (cloudsql://schema, cloudsql://table/{schema}/{table}) or list_tables/describe_table for progressive schema discovery. Use explain_query, query_readonly, vector_search, lint_migration, or diagnose_performance for safe, firewalled Google Cloud SQL access."
                 }),
             )),
             "ping" => Some(JsonRpcResponse::ok(id, json!({}))),
@@ -108,6 +130,7 @@ impl McpServer {
                 Some(JsonRpcResponse::ok(id, json!({ "tools": tools })))
             }
             "tools/call" => {
+                let started = Instant::now();
                 let params = req.params.unwrap_or_else(|| json!({}));
                 let Some(tool_name) = params.get("name").and_then(Value::as_str) else {
                     return Some(JsonRpcResponse::err(
@@ -122,6 +145,27 @@ impl McpServer {
                     .cloned()
                     .unwrap_or_else(|| json!({}));
                 let call_result = self.toolbox.call_tool(tool_name, &args).await;
+                self.metrics
+                    .record_tool_call(call_result.is_error, started.elapsed().as_millis() as u64);
+                if let Some(crate::protocol::McpContent::Text { text }) =
+                    call_result.content.first()
+                {
+                    if call_result.is_error
+                        && (text.contains("GUARD_POLICY_VIOLATION")
+                            || text.contains("GUARD_TENANT_SCOPE_VIOLATION")
+                            || text.contains("GUARD_QUOTA_EXCEEDED"))
+                    {
+                        self.metrics.inc_firewall_denial();
+                    }
+                    if let Ok(parsed) = serde_json::from_str::<Value>(text) {
+                        if let Some(hits) = parsed
+                            .pointer("/data/prompt_injection_findings")
+                            .and_then(Value::as_array)
+                        {
+                            self.metrics.add_prompt_injections(hits.len() as u64);
+                        }
+                    }
+                }
                 let value = serde_json::to_value(call_result).unwrap_or_else(|e| {
                     json!({
                         "content": [{ "type": "text", "text": format!("serialization error: {e}") }],
@@ -129,6 +173,63 @@ impl McpServer {
                     })
                 });
                 Some(JsonRpcResponse::ok(id, value))
+            }
+            "resources/list" => {
+                let resources = self.toolbox.list_resources();
+                Some(JsonRpcResponse::ok(id, json!({ "resources": resources })))
+            }
+            "resources/templates/list" => {
+                let templates = self.toolbox.list_resource_templates();
+                Some(JsonRpcResponse::ok(
+                    id,
+                    json!({ "resourceTemplates": templates }),
+                ))
+            }
+            "resources/read" => {
+                self.metrics.inc_resource_read();
+                let params = req.params.unwrap_or_else(|| json!({}));
+                let Some(uri) = params.get("uri").and_then(Value::as_str) else {
+                    return Some(JsonRpcResponse::err(
+                        id,
+                        -32602,
+                        "resources/read missing required params.uri",
+                        None,
+                    ));
+                };
+                match self.toolbox.read_resource(uri).await {
+                    Ok(content) => Some(JsonRpcResponse::ok(id, json!({ "contents": [content] }))),
+                    Err(err) => Some(JsonRpcResponse::err(id, -32602, err, None)),
+                }
+            }
+            "prompts/list" => {
+                let prompts = self.toolbox.list_prompts();
+                Some(JsonRpcResponse::ok(id, json!({ "prompts": prompts })))
+            }
+            "prompts/get" => {
+                self.metrics.inc_prompt_get();
+                let params = req.params.unwrap_or_else(|| json!({}));
+                let Some(name) = params.get("name").and_then(Value::as_str) else {
+                    return Some(JsonRpcResponse::err(
+                        id,
+                        -32602,
+                        "prompts/get missing required params.name",
+                        None,
+                    ));
+                };
+                let args = params
+                    .get("arguments")
+                    .cloned()
+                    .unwrap_or_else(|| json!({}));
+                match self.toolbox.get_prompt(name, &args) {
+                    Ok((description, messages)) => Some(JsonRpcResponse::ok(
+                        id,
+                        json!({
+                            "description": description,
+                            "messages": messages
+                        }),
+                    )),
+                    Err(err) => Some(JsonRpcResponse::err(id, -32602, err, None)),
+                }
             }
             other => Some(JsonRpcResponse::err(
                 id,
@@ -341,9 +442,34 @@ async fn handle_http_conn(
         .await;
     }
 
+    if method == "GET" && path == "/metrics" {
+        let body_text = server.metrics.render_prometheus();
+        return write_http_with_content_type(
+            stream,
+            200,
+            "text/plain; version=0.0.4; charset=utf-8",
+            body_text.as_bytes(),
+        )
+        .await;
+    }
+
+    if method == "GET" && path == "/.well-known/oauth-protected-resource" {
+        if let Some(meta) = &server.oauth_metadata {
+            let bytes = serde_json::to_vec(meta.as_ref()).unwrap_or_default();
+            return write_http(stream, 200, &bytes).await;
+        }
+        return write_http(
+            stream,
+            404,
+            br#"{"error":"OAuth 2.1 protected resource metadata not configured"}"#,
+        )
+        .await;
+    }
+
     // Stateless Serverless HTTP Data API routes (same constant-time Bearer auth)
     if server.data_api.enabled && path.starts_with("/v1/") {
         if !server.verify_bearer(headers.get("authorization").map(String::as_str)) {
+            server.metrics.inc_auth_failure();
             return write_http(
                 stream,
                 401,
@@ -356,6 +482,7 @@ async fn handle_http_conn(
 
     if method == "POST" && (path == "/mcp" || path == "/") {
         if !server.verify_bearer(headers.get("authorization").map(String::as_str)) {
+            server.metrics.inc_auth_failure();
             return write_http(
                 stream,
                 401,
@@ -410,9 +537,13 @@ async fn handle_data_api_route(
     }
 
     if method == "POST" && path == "/v1/query" {
+        let started = Instant::now();
         let req: DataApiQueryRequest = match serde_json::from_slice(body) {
             Ok(r) => r,
             Err(err) => {
+                server
+                    .metrics
+                    .record_data_api(true, started.elapsed().as_millis() as u64);
                 let bytes = serde_json::to_vec(&json!({
                     "error": format!("invalid /v1/query JSON payload: {err}")
                 }))
@@ -423,17 +554,32 @@ async fn handle_data_api_route(
         let bound_sql = match bind_positional_params(&req.sql, &req.params) {
             Ok(s) => s,
             Err(err) => {
+                server
+                    .metrics
+                    .record_data_api(true, started.elapsed().as_millis() as u64);
                 let bytes = serde_json::to_vec(&json!({ "error": err })).unwrap_or_default();
                 return write_http(stream, 400, &bytes).await;
             }
         };
         return match server.toolbox.execute_readonly_sql(&bound_sql).await {
             Ok(res) => {
+                server
+                    .metrics
+                    .record_data_api(false, started.elapsed().as_millis() as u64);
+                server
+                    .metrics
+                    .add_prompt_injections(res.data.prompt_injection_findings.len() as u64);
                 let bytes = serde_json::to_vec(&res).unwrap_or_default();
                 write_http(stream, 200, &bytes).await
             }
             Err(err) => {
+                server
+                    .metrics
+                    .record_data_api(true, started.elapsed().as_millis() as u64);
                 let (status, payload) = guard_err_http(err);
+                if status == 403 || status == 429 {
+                    server.metrics.inc_firewall_denial();
+                }
                 let bytes = serde_json::to_vec(&payload).unwrap_or_default();
                 write_http(stream, status, &bytes).await
             }
@@ -509,6 +655,7 @@ async fn handle_data_api_route(
             let cache_key = format!("{}::{}", ep.name, bound_sql);
             if ep.cache_ttl_secs > 0 {
                 if let Some(cached) = server.endpoint_cache.get(&cache_key) {
+                    server.metrics.record_endpoint_cache(true);
                     let bytes = serde_json::to_vec(&json!({
                         "endpoint": ep.name,
                         "cached": true,
@@ -518,6 +665,7 @@ async fn handle_data_api_route(
                     return write_http(stream, 200, &bytes).await;
                 }
             }
+            server.metrics.record_endpoint_cache(false);
 
             return match server.toolbox.execute_readonly_sql(&bound_sql).await {
                 Ok(res) => {
@@ -617,6 +765,15 @@ async fn write_http(
     status: u16,
     body: &[u8],
 ) -> std::io::Result<()> {
+    write_http_with_content_type(stream, status, "application/json", body).await
+}
+
+async fn write_http_with_content_type(
+    stream: &mut tokio::net::TcpStream,
+    status: u16,
+    content_type: &str,
+    body: &[u8],
+) -> std::io::Result<()> {
     let reason = match status {
         200 => "OK",
         202 => "Accepted",
@@ -631,7 +788,7 @@ async fn write_http(
         _ => "Error",
     };
     let head = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
     );
     stream.write_all(head.as_bytes()).await?;
