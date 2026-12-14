@@ -7,6 +7,7 @@ members = [
     "crates/cloud-sql-sea-orm",
     "crates/cloud-sql-guard",
     "crates/cloud-sql-mcp",
+    "crates/cloud-sql-adk",
     "crates/cargo-cloud-sql",
 ]
 
@@ -27,6 +28,7 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "serd
 clap = { version = "4", features = ["derive", "env"] }
 cloud-sql-connector = { version = "0.3.0", path = "crates/cloud-sql-connector" }
 cloud-sql-guard = { version = "0.3.0", path = "crates/cloud-sql-guard" }
+cloud-sql-mcp = { version = "0.3.0", path = "crates/cloud-sql-mcp" }
 cloud-sql-sqlx = { version = "0.3.0", path = "crates/cloud-sql-sqlx", default-features = false }
 cloud-sql-tokio-postgres = { version = "0.3.0", path = "crates/cloud-sql-tokio-postgres" }
 deadpool = "0.12"
