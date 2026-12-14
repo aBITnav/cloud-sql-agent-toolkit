@@ -28,6 +28,7 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 
 [dev-dependencies]
+cargo-cloud-sql = { path = "../cargo-cloud-sql" }
 chrono.workspace = true
 rcgen.workspace = true
 reqwest.workspace = true

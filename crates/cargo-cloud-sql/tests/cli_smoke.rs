@@ -19,6 +19,11 @@ fn cli_supports_direct_and_cargo_subcommand_invocation() {
         "pull-sample",
         "emulator",
         "branch",
+        "wif-init",
+        "iam-audit",
+        "tf-drift",
+        "bq-query",
+        "sandbox",
     ] {
         assert!(stdout.contains(cmd), "missing subcommand '{cmd}' in --help");
     }
@@ -70,6 +75,81 @@ fn cli_supports_direct_and_cargo_subcommand_invocation() {
     let unsafe_stdout = String::from_utf8_lossy(&unsafe_out.stdout);
     assert!(unsafe_stdout.contains("CREATE_INDEX_NOT_CONCURRENTLY"));
     assert!(unsafe_stdout.contains("UNFILTERED_MASS_DELETE"));
+
+    // Offline binary invocation of `cargo cloud-sql wif-init --json`
+    let wif_out = Command::new(bin)
+        .args([
+            "cloud-sql",
+            "wif-init",
+            "--project",
+            "demo-proj",
+            "--project-number",
+            "123456789",
+            "--instance",
+            "demo-proj:us-central1:prod-pg",
+            "--repo",
+            "acme/app",
+            "--repo-id",
+            "987654321",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(wif_out.status.success());
+    let wif_stdout = String::from_utf8_lossy(&wif_out.stdout);
+    assert!(wif_stdout.contains("assertion.repository_id == '987654321'"));
+
+    // Offline binary invocation of `cargo cloud-sql bq-query`
+    let bq_out = Command::new(bin)
+        .args([
+            "cloud-sql",
+            "bq-query",
+            "--connection",
+            "demo-proj.us.prod-pg",
+            "--sql",
+            "SELECT count(*) FROM orders",
+            "--limit",
+            "10",
+        ])
+        .output()
+        .unwrap();
+    assert!(bq_out.status.success());
+    let bq_stdout = String::from_utf8_lossy(&bq_out.stdout);
+    assert!(bq_stdout.contains("EXTERNAL_QUERY("));
+    assert!(bq_stdout.contains("LIMIT 10;"));
+
+    // Offline binary invocation of `cargo cloud-sql sandbox create / ls / prune`
+    let sb_dir = tmp.join("sandboxes");
+    let sb_create = Command::new(bin)
+        .args([
+            "cloud-sql",
+            "sandbox",
+            "create",
+            "agent-smoke",
+            "--dir",
+            sb_dir.to_str().unwrap(),
+            "--ttl",
+            "0s",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(sb_create.status.success());
+    assert!(String::from_utf8_lossy(&sb_create.stdout).contains("\"session_id\": \"agent-smoke\""));
+
+    let sb_prune = Command::new(bin)
+        .args([
+            "cloud-sql",
+            "sandbox",
+            "prune",
+            "--dir",
+            sb_dir.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(sb_prune.status.success());
+    assert!(String::from_utf8_lossy(&sb_prune.stdout).contains("\"session_id\": \"agent-smoke\""));
 
     let _ = std::fs::remove_dir_all(&tmp);
 }

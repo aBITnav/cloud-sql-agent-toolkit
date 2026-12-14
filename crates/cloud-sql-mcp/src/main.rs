@@ -4,13 +4,24 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use clap::{Parser, ValueEnum};
-use cloud_sql_connector::{Dialer, IpType, RefreshStrategy, ReplicaRouter};
+use cloud_sql_connector::{
+    Dialer, IpType, RefreshStrategy, ReplicaRouter, SecretManagerClient, SECRET_MANAGER_SCHEME,
+};
 use cloud_sql_guard::{
-    AgentContext, FirewallPolicy, GuardConfig, JsonlFileAuditSink, SafeMySqlExecutor,
-    SafePgExecutor, SessionPolicy,
+    AgentContext, ApprovalQueue, AuditSink, FirewallPolicy, GcpCloudLoggingAuditSink, GuardConfig,
+    JsonlFileAuditSink, SafeMySqlExecutor, SafePgExecutor, SemanticLayer, SessionPolicy,
+    SqliteAgentMemoryStore,
 };
 use cloud_sql_mcp::{CloudSqlToolbox, DataApiConfig, McpServer, OAuthProtectedResourceMetadata};
 use tracing_subscriber::EnvFilter;
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum LogFormatArg {
+    /// Human-readable text logs on stderr.
+    Text,
+    /// GCP Cloud Logging structured JSON on stderr (auto-parsed by Cloud Run & GKE).
+    GcpJson,
+}
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum TransportMode {
@@ -182,6 +193,29 @@ struct Cli {
     /// Trusted OAuth 2.1 / OIDC authorization server issuer URL(s) (defaults to https://accounts.google.com).
     #[arg(long, env = "MCP_OAUTH_ISSUERS", value_delimiter = ',')]
     oauth_issuers: Vec<String>,
+
+    /// Enable the Human-in-the-Loop (HITL) Write Approval Queue (propose_write, list_proposals,
+    /// and HTTP /v1/approvals/* routes).
+    #[arg(long, env = "CLOUDSQL_ENABLE_APPROVALS", default_value_t = false)]
+    enable_approvals: bool,
+
+    /// Path to a declarative Business Semantic Layer JSON file (enables query_metric tool and
+    /// cloudsql://semantic/catalog MCP resource).
+    #[arg(long, env = "CLOUDSQL_SEMANTIC_LAYER")]
+    semantic_layer: Option<PathBuf>,
+
+    /// Path to a SQLite database for persistent Agent Memory & Workflow Checkpointing
+    /// (enables remember_fact and recall_memories MCP tools; use ':memory:' for ephemeral).
+    #[arg(long, env = "CLOUDSQL_MEMORY_DB")]
+    memory_db: Option<String>,
+
+    /// Audit log formatting mode (text or gcp-json for Cloud Run / GKE Cloud Logging).
+    #[arg(long, value_enum, env = "CLOUDSQL_LOG_FORMAT", default_value_t = LogFormatArg::Text)]
+    log_format: LogFormatArg,
+
+    /// Optional GCP project ID attached to Cloud Logging trace correlation fields.
+    #[arg(long, env = "GOOGLE_CLOUD_PROJECT")]
+    gcp_project: Option<String>,
 }
 
 #[tokio::main]
@@ -208,7 +242,30 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let dialer = dialer_builder.build().await?;
 
-    let toolbox = match cli.instance {
+    // Resolve optional sm:// Google Secret Manager URIs for passwords and HTTP auth tokens.
+    let secret_client = SecretManagerClient::new(dialer.token_provider())?;
+    let resolved_password = match &cli.password {
+        Some(raw) if raw.trim().starts_with(SECRET_MANAGER_SCHEME) => {
+            Some(secret_client.resolve_maybe_secret(raw).await?)
+        }
+        other => other.clone(),
+    };
+    let resolved_http_token = match &cli.http_auth_token {
+        Some(raw) if raw.trim().starts_with(SECRET_MANAGER_SCHEME) => {
+            Some(secret_client.resolve_maybe_secret(raw).await?)
+        }
+        other => other.clone(),
+    };
+
+    let audit_sink: Option<Arc<dyn AuditSink>> = match (cli.log_format, cli.audit_log) {
+        (LogFormatArg::GcpJson, _) => {
+            Some(Arc::new(GcpCloudLoggingAuditSink::stderr(cli.gcp_project)))
+        }
+        (LogFormatArg::Text, Some(log_path)) => Some(Arc::new(JsonlFileAuditSink::new(log_path))),
+        (LogFormatArg::Text, None) => None,
+    };
+
+    let mut toolbox = match cli.instance {
         Some(instance) => {
             let user = cli
                 .user
@@ -263,14 +320,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 EngineArg::Postgres => {
                     let mut exec = SafePgExecutor::new(dialer, instance, user, cli.db)
                         .with_guard_config(guard_cfg);
-                    if let Some(pw) = cli.password {
+                    if let Some(pw) = resolved_password {
                         exec = exec.with_password(pw);
                     }
                     if let Some(router) = replica_router {
                         exec = exec.with_replica_router(router);
                     }
-                    if let Some(log_path) = cli.audit_log {
-                        exec = exec.with_audit_sink(Arc::new(JsonlFileAuditSink::new(log_path)));
+                    if let Some(sink) = audit_sink {
+                        exec = exec.with_audit_sink(sink);
                     }
                     CloudSqlToolbox::with_executor(exec)
                 }
@@ -279,14 +336,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         .with_iam_auth(cli.iam)
                         .with_ip_type(cli.ip.into())
                         .with_guard_config(guard_cfg);
-                    if let Some(pw) = cli.password {
+                    if let Some(pw) = resolved_password {
                         exec = exec.with_password(pw);
                     }
                     if let Some(router) = replica_router {
                         exec = exec.with_replica_router(router);
                     }
-                    if let Some(log_path) = cli.audit_log {
-                        exec = exec.with_audit_sink(Arc::new(JsonlFileAuditSink::new(log_path)));
+                    if let Some(sink) = audit_sink {
+                        exec = exec.with_audit_sink(sink);
                     }
                     CloudSqlToolbox::with_mysql_executor(exec)
                 }
@@ -295,8 +352,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         None => CloudSqlToolbox::dialer_only(dialer),
     };
 
+    if cli.enable_approvals {
+        toolbox = toolbox.with_approval_queue(ApprovalQueue::new());
+    }
+    if let Some(sem_path) = cli.semantic_layer {
+        let layer = SemanticLayer::from_file(sem_path)?;
+        toolbox = toolbox.with_semantic_layer(layer);
+    }
+    if let Some(mem_path) = cli.memory_db {
+        let store = if mem_path == ":memory:" {
+            SqliteAgentMemoryStore::in_memory().await?
+        } else {
+            SqliteAgentMemoryStore::open_file(mem_path).await?
+        };
+        toolbox = toolbox.with_memory_store(store);
+    }
+
     let mut server = McpServer::new(toolbox);
-    if let Some(token) = cli.http_auth_token {
+    if let Some(token) = resolved_http_token {
         server = server.with_http_auth_token(token);
     }
     if let Some(ep_path) = cli.endpoints_file {

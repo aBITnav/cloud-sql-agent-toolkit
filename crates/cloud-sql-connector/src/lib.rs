@@ -48,6 +48,7 @@ pub mod error;
 pub mod instance;
 pub mod proxy;
 pub mod router;
+pub mod secrets;
 pub mod tls;
 
 pub use admin_api::{
@@ -87,3 +88,6 @@ pub use error::{Error, ErrorCode, Remediation, Result, StructuredError};
 pub use instance::{format_mysql_iam_user, format_postgres_iam_user, InstanceConnectionName};
 pub use proxy::LocalProxy;
 pub use router::ReplicaRouter;
+pub use secrets::{
+    SecretManagerClient, SecretVersionRef, DEFAULT_SECRET_MANAGER_BASE_URL, SECRET_MANAGER_SCHEME,
+};

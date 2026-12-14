@@ -16,9 +16,20 @@ use cloud_sql_guard::{
 use tokio::process::Command;
 
 pub mod emulator;
+pub mod gcp_ops;
 pub mod sample;
+pub mod sandbox;
 pub use emulator::{CloudSqlEmulator, EmulatorConfig, EmulatorEndpoints};
+pub use gcp_ops::{
+    analyze_iam_roles, audit_iam_chain, check_tf_drift, generate_bq_federated_sql,
+    generate_wif_scaffold, DesiredInstanceSpec, DriftFinding, IamAuditFinding, IamAuditReport,
+    PgRolePrivilege, TfDriftReport, WifScaffoldOptions, WifScaffoldOutput,
+};
 pub use sample::{pull_sanitized_sample, PullSampleOptions, PullSampleReport};
+pub use sandbox::{
+    create_agent_sandbox, list_agent_sandboxes, prune_expired_sandboxes, AgentSandboxInfo,
+    SandboxPruneReport,
+};
 
 /// Target database wire protocol for `DATABASE_URL` construction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

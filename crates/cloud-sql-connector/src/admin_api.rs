@@ -348,6 +348,12 @@ impl AdminApiClient {
         &self.user_agent
     }
 
+    /// Clone the underlying [`TokenProvider`] (e.g., to share ADC/WIF/impersonation credentials
+    /// with [`crate::SecretManagerClient`]).
+    pub fn token_provider(&self) -> Arc<dyn TokenProvider> {
+        Arc::clone(&self.token_provider)
+    }
+
     /// Fetch `connectSettings` (Server CA cert, IP mappings, DNS names, CA mode, region)
     /// for a Cloud SQL instance.
     pub async fn get_connect_settings(

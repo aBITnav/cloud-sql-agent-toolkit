@@ -17,6 +17,7 @@ dns-resolution = ["dep:hickory-resolver"]
 
 [dependencies]
 async-trait.workspace = true
+base64.workspace = true
 chrono.workspace = true
 gcp_auth = { workspace = true, optional = true }
 hickory-resolver = { workspace = true, optional = true }

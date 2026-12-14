@@ -17,12 +17,15 @@
 //!   `traceparent` for Google Cloud SQL Query Insights.
 //! - **Transactional Dry-Run:** Opt-in `BEGIN ... ROLLBACK` validation for DDL/DML migrations.
 
+pub mod agent_memory;
+pub mod approval;
 pub mod ast;
 pub mod budget;
 pub mod error;
 pub mod executor;
 pub mod explain;
 pub mod firewall;
+pub mod gcp_logging;
 pub mod insights;
 pub mod migration_lint;
 #[cfg(feature = "mysql")]
@@ -30,8 +33,18 @@ pub mod mysql_executor;
 pub mod policy;
 pub mod rw_router;
 pub mod schema_diff;
+pub mod semantic;
 pub mod telemetry;
 
+#[cfg(feature = "sqlite-memory")]
+pub use agent_memory::SqliteAgentMemoryStore;
+pub use agent_memory::{
+    cosine_similarity, postgres_agent_memory_ddl, AgentMemoryEntry, MemorySearchHit,
+    PutMemoryInput, WorkflowCheckpoint,
+};
+pub use approval::{
+    sql_sha256_hex, ApprovalQueue, ProposalStatus, ProposeWriteInput, WriteProposal,
+};
 pub use ast::{classify_sql, validate_readonly_sql, SqlClassification};
 pub use budget::{detect_pgvector_dimensions, format_columnar_result, ColumnarResult, PiiRedactor};
 pub use error::{GuardError, Result};
@@ -44,6 +57,7 @@ pub use firewall::{
     validate_firewall_sql, AgentQuotaTracker, AuditDecision, AuditEvent, AuditSink, FirewallPolicy,
     InMemoryAuditSink, InjectionFinding, JsonlFileAuditSink, PromptInjectionScanner, TableRef,
 };
+pub use gcp_logging::{format_gcp_cloud_logging_entry, GcpCloudLoggingAuditSink};
 pub use insights::{
     analyze_insights, attach_vector_index_advice, format_insights_human, ActivitySummary,
     BloatFinding, IndexStatRow, InsightRecommendation, InsightsConfig, InsightsReport,
@@ -61,5 +75,9 @@ pub use rw_router::{ReadWriteRouter, RouteDecision, RouteRole, RwRouterConfig};
 pub use schema_diff::{
     diff_schemas, format_schema_diff_human, ColumnChange, SchemaDiffReport, SchemaSnapshot,
     TableDiff,
+};
+pub use semantic::{
+    compile_metric_query, CompiledMetricQuery, MetricFilter, MetricFilterOp, MetricQueryRequest,
+    SemanticDimension, SemanticEntity, SemanticJoin, SemanticLayer, SemanticMetric,
 };
 pub use telemetry::{append_sqlcommenter, AgentContext};
