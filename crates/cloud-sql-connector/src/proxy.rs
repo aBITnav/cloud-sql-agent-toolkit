@@ -36,13 +36,15 @@ impl std::fmt::Debug for LocalProxy {
 }
 
 impl LocalProxy {
-    /// Bind an ephemeral loopback TCP listener (`127.0.0.1:0`) forwarding to `instance`.
-    pub(crate) async fn bind_tcp(
+    /// Bind a loopback TCP listener (`127.0.0.1:<port>`, or ephemeral when `port == 0`)
+    /// forwarding to `instance`.
+    pub(crate) async fn bind_tcp_on_port(
         dialer: Dialer,
         instance: InstanceConnectionName,
         options: DialOptions,
+        port: u16,
     ) -> Result<Self> {
-        let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
+        let listener = TcpListener::bind(("127.0.0.1", port)).await?;
         let local_addr = listener.local_addr()?;
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
         let instance_str = instance.to_string();

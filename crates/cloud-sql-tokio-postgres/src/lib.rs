@@ -86,6 +86,30 @@ pub async fn connect(
     connect_with_config(dialer, instance, &cfg, &DialOptions::default()).await
 }
 
+/// Connect to a Google Cloud SQL for PostgreSQL instance over mTLS 1.3 with Cloud SQL's
+/// irreversible engine-level read-only session lock (`cloudsql_session_read_only=locked`) and
+/// defensive query/lock timeouts—ideal for AI agents, MCP tools, and read-only analytics.
+///
+/// Once established, any mutation (`INSERT`, `UPDATE`, `DELETE`, `DDL`, `VACUUM`, `NOTIFY`, or
+/// volatile procedural side effects) is permanently rejected by the PostgreSQL engine with
+/// `SQLSTATE 25006` and cannot be overridden via `SET TRANSACTION READ WRITE`.
+pub async fn connect_readonly_locked(
+    dialer: &Dialer,
+    instance: &str,
+    user: &str,
+    dbname: &str,
+    statement_timeout_ms: u64,
+    lock_timeout_ms: u64,
+) -> Result<(Client, CloudSqlConnection)> {
+    let mut cfg = Config::new();
+    cfg.user(format_postgres_iam_user(user));
+    cfg.dbname(dbname);
+    cfg.options(format!(
+        "-c cloudsql_session_read_only=locked -c statement_timeout={statement_timeout_ms} -c lock_timeout={lock_timeout_ms}"
+    ));
+    connect_with_config(dialer, instance, &cfg, &DialOptions::default()).await
+}
+
 /// Connect to a Google Cloud SQL for PostgreSQL instance with an explicit password.
 pub async fn connect_with_password(
     dialer: &Dialer,

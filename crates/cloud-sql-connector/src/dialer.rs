@@ -15,7 +15,7 @@ use tokio_rustls::client::TlsStream;
 use tokio_rustls::TlsConnector;
 use tracing::{debug, warn};
 
-use crate::admin_api::AdminApiClient;
+use crate::admin_api::{AdminApiClient, InstanceResource};
 #[cfg(feature = "gcp-adc")]
 use crate::auth::GcpAdcTokenProvider;
 use crate::auth::TokenProvider;
@@ -25,6 +25,9 @@ use crate::config::{
     DEFAULT_ADMIN_API_BASE_URL, DEFAULT_DIAL_TIMEOUT, DEFAULT_KEEPALIVE, DEFAULT_REFRESH_BUFFER,
 };
 use crate::crypto::ClientKeyPair;
+use crate::diagnostics::{
+    check_backup_safety, run_diagnostics, BackupSafetyReport, DiagOptions, DiagnosticsReport,
+};
 use crate::error::{Error, Result};
 use crate::instance::InstanceConnectionName;
 use crate::proxy::LocalProxy;
@@ -102,6 +105,7 @@ impl AsyncWrite for CloudSqlStream {
 }
 
 struct DialerInner {
+    admin_api: AdminApiClient,
     cache: InstanceCache,
     default_ip_types: Vec<IpType>,
     default_auth_type: AuthType,
@@ -148,6 +152,48 @@ impl Dialer {
     /// Start configuring a custom [`Dialer`] with [`DialerBuilder`].
     pub fn builder() -> DialerBuilder {
         DialerBuilder::default()
+    }
+
+    /// Start configuring a [`DialerBuilder`] pre-tuned for Google Cloud Run / serverless:
+    /// - [`RefreshStrategy::Lazy`] (avoids throttled CPU background loops during scale-to-zero)
+    /// - [`IpType::Private`] with [`IpType::Public`] fallback
+    /// - [`AuthType::Iam`] automatic IAM database authentication
+    /// - 15-second dial timeout
+    pub fn cloud_run_builder() -> DialerBuilder {
+        DialerBuilder::default().cloud_run_preset()
+    }
+
+    /// Access the underlying [`AdminApiClient`] for read-only metadata, instance discovery,
+    /// and backup inspection.
+    pub fn admin_api(&self) -> &AdminApiClient {
+        &self.inner.admin_api
+    }
+
+    /// Return the default [`AuthType`] configured on this dialer.
+    pub fn default_auth_type(&self) -> AuthType {
+        self.inner.default_auth_type
+    }
+
+    /// List all Cloud SQL instances in a Google Cloud project.
+    pub async fn list_instances(&self, project: &str) -> Result<Vec<InstanceResource>> {
+        self.inner.admin_api.list_instances(project).await
+    }
+
+    /// Run a structured connectivity, IAM flag, backup/PITR, and mTLS 1.3 diagnostic suite
+    /// against `instance`, returning machine-readable remediation guidance.
+    pub async fn diagnose(&self, instance: &str, options: &DiagOptions) -> DiagnosticsReport {
+        run_diagnostics(self, instance, options).await
+    }
+
+    /// Verify that automated backups, PITR, and a fresh `SUCCESSFUL` backup within `max_age`
+    /// exist on `instance` before executing a destructive migration.
+    pub async fn verify_backup_safety(
+        &self,
+        instance: &str,
+        max_age: Duration,
+    ) -> Result<BackupSafetyReport> {
+        let parsed = InstanceConnectionName::parse(instance)?;
+        check_backup_safety(self, &parsed, max_age).await
     }
 
     /// Pre-warm the certificate & connection metadata cache for an instance so subsequent
@@ -224,8 +270,19 @@ impl Dialer {
         instance: &str,
         options: DialOptions,
     ) -> Result<LocalProxy> {
+        self.local_proxy_on_port(instance, options, 0).await
+    }
+
+    /// Spawn an in-process loopback TCP proxy bound to `127.0.0.1:<port>` (`0` selects a free
+    /// ephemeral port).
+    pub async fn local_proxy_on_port(
+        &self,
+        instance: &str,
+        options: DialOptions,
+        port: u16,
+    ) -> Result<LocalProxy> {
         let parsed = InstanceConnectionName::parse(instance)?;
-        LocalProxy::bind_tcp(self.clone(), parsed, options).await
+        LocalProxy::bind_tcp_on_port(self.clone(), parsed, options, port).await
     }
 
     /// Gracefully shut down all background certificate refresh tasks.
@@ -342,6 +399,19 @@ impl Default for DialerBuilder {
 }
 
 impl DialerBuilder {
+    /// Configure opinionated Cloud Run / serverless defaults:
+    /// - [`RefreshStrategy::Lazy`] (no background CPU polling under throttling)
+    /// - [`AuthType::Iam`]
+    /// - `[IpType::Private, IpType::Public]` preference order
+    /// - 15-second dial timeout
+    pub fn cloud_run_preset(mut self) -> Self {
+        self.refresh_strategy = RefreshStrategy::Lazy;
+        self.auth_type = AuthType::Iam;
+        self.ip_types = vec![IpType::Private, IpType::Public];
+        self.dial_timeout = Duration::from_secs(15);
+        self
+    }
+
     /// Enable or disable automatic IAM database authentication (`sqlservice.login`).
     pub fn with_iam_auth(mut self, enabled: bool) -> Self {
         self.auth_type = if enabled {
@@ -449,7 +519,7 @@ impl DialerBuilder {
         )?;
 
         let cache = InstanceCache::new(
-            admin_api,
+            admin_api.clone(),
             key_pair,
             self.refresh_strategy,
             self.refresh_buffer,
@@ -457,6 +527,7 @@ impl DialerBuilder {
 
         Ok(Dialer {
             inner: Arc::new(DialerInner {
+                admin_api,
                 cache,
                 default_ip_types: self.ip_types,
                 default_auth_type: self.auth_type,

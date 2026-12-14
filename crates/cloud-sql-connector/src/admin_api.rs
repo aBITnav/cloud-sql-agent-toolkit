@@ -38,7 +38,7 @@ impl ServerCaMode {
     }
 }
 
-/// An IP address mapping returned by `connectSettings`.
+/// An IP address mapping returned by `connectSettings` or `instances.get`.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct IpMapping {
@@ -120,6 +120,142 @@ pub struct ConnectSettingsResponse {
     /// Custom Subject Alternative Names configured on the instance certificate.
     #[serde(default)]
     pub custom_subject_alternative_names: Vec<String>,
+}
+
+/// A database flag configured on a Cloud SQL instance.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct DatabaseFlag {
+    /// Flag name (e.g., `cloudsql.iam_authentication`).
+    pub name: String,
+    /// Flag value (e.g., `on`).
+    #[serde(default)]
+    pub value: String,
+}
+
+/// Backup and Point-in-Time Recovery (PITR) settings for a Cloud SQL instance.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackupConfiguration {
+    /// Whether automated daily backups are enabled.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Whether Point-in-Time Recovery (PostgreSQL WAL / MySQL binlog PITR) is enabled.
+    #[serde(default)]
+    pub point_in_time_recovery_enabled: bool,
+    /// Whether MySQL binary logging is enabled.
+    #[serde(default)]
+    pub binary_log_enabled: bool,
+    /// Retained days of transaction logs for PITR.
+    #[serde(default)]
+    pub transaction_log_retention_days: Option<i32>,
+}
+
+/// Instance configuration settings returned by `instances.get` / `instances.list`.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InstanceSettings {
+    /// Machine tier (e.g., `db-custom-2-7680`, `db-perf-optimized-N-4`).
+    #[serde(default)]
+    pub tier: Option<String>,
+    /// Configured database flags.
+    #[serde(default)]
+    pub database_flags: Vec<DatabaseFlag>,
+    /// Backup and PITR configuration.
+    #[serde(default)]
+    pub backup_configuration: Option<BackupConfiguration>,
+}
+
+/// Cloud SQL instance metadata returned by `instances.get` and `instances.list`.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InstanceResource {
+    /// Instance name.
+    pub name: String,
+    /// Project ID.
+    #[serde(default)]
+    pub project: String,
+    /// Region (e.g., `us-central1`).
+    #[serde(default)]
+    pub region: String,
+    /// Canonical connection name (`project:region:instance`).
+    #[serde(default)]
+    pub connection_name: Option<String>,
+    /// Database engine and version (e.g., `POSTGRES_16`, `MYSQL_8_4`).
+    #[serde(default)]
+    pub database_version: Option<String>,
+    /// Lifecycle state (e.g., `RUNNABLE`, `PENDING_CREATE`, `MAINTENANCE`).
+    #[serde(default)]
+    pub state: Option<String>,
+    /// Instance IP mappings.
+    #[serde(default)]
+    pub ip_addresses: Vec<IpMapping>,
+    /// Read replica instance names attached to this primary.
+    #[serde(default)]
+    pub replica_names: Vec<String>,
+    /// Instance settings including flags and backup configuration.
+    #[serde(default)]
+    pub settings: Option<InstanceSettings>,
+}
+
+impl InstanceResource {
+    /// Check whether a specific database flag is enabled (`on` / `true` / `1`).
+    pub fn is_flag_enabled(&self, flag_name: &str) -> bool {
+        self.settings
+            .as_ref()
+            .map(|s| {
+                s.database_flags.iter().any(|f| {
+                    f.name.eq_ignore_ascii_case(flag_name)
+                        && matches!(
+                            f.value.trim().to_ascii_lowercase().as_str(),
+                            "on" | "true" | "1"
+                        )
+                })
+            })
+            .unwrap_or(false)
+    }
+
+    /// Return the canonical connection name (`project:region:instance`).
+    pub fn canonical_connection_name(&self) -> String {
+        self.connection_name
+            .clone()
+            .unwrap_or_else(|| format!("{}:{}:{}", self.project, self.region, self.name))
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct InstancesListResponse {
+    #[serde(default)]
+    items: Vec<InstanceResource>,
+}
+
+/// A Cloud SQL backup run returned by `backupRuns.list`.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackupRun {
+    /// Backup run ID.
+    #[serde(default)]
+    pub id: Option<String>,
+    /// Backup status (`SUCCESSFUL`, `RUNNING`, `FAILED`, etc.).
+    #[serde(default)]
+    pub status: String,
+    /// Backup kind (`SNAPSHOT`, `PHYSICAL`).
+    #[serde(default)]
+    pub backup_kind: Option<String>,
+    /// Start timestamp (RFC 3339).
+    #[serde(default)]
+    pub start_time: Option<DateTime<Utc>>,
+    /// Completion timestamp (RFC 3339).
+    #[serde(default)]
+    pub end_time: Option<DateTime<Utc>>,
+    /// Scheduled window start timestamp.
+    #[serde(default)]
+    pub window_start_time: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct BackupRunsListResponse {
+    #[serde(default)]
+    items: Vec<BackupRun>,
 }
 
 /// Request body for `POST /sql/v1beta4/projects/{project}/instances/{instance}:generateEphemeralCert`.
@@ -222,14 +358,82 @@ impl AdminApiClient {
         Self::decode_response(resp).await
     }
 
+    /// Fetch full read-only instance metadata (`instances.get`), including database flags
+    /// (`cloudsql.iam_authentication`), backup/PITR configuration, state, and read replicas.
+    pub async fn get_instance(
+        &self,
+        instance: &InstanceConnectionName,
+    ) -> Result<InstanceResource> {
+        let admin_token = self.token_provider.token(&[SQL_ADMIN_SCOPE]).await?;
+        let url = format!(
+            "{}/sql/v1beta4/projects/{}/instances/{}",
+            self.base_url,
+            instance.project(),
+            instance.name()
+        );
+
+        debug!(instance = %instance, url = %url, "fetching Cloud SQL instance metadata");
+
+        let resp = self
+            .http
+            .get(&url)
+            .bearer_auth(&admin_token.value)
+            .send()
+            .await?;
+
+        Self::decode_response(resp).await
+    }
+
+    /// List all Cloud SQL instances in a GCP project (`instances.list`).
+    pub async fn list_instances(&self, project: &str) -> Result<Vec<InstanceResource>> {
+        let admin_token = self.token_provider.token(&[SQL_ADMIN_SCOPE]).await?;
+        let url = format!(
+            "{}/sql/v1beta4/projects/{}/instances",
+            self.base_url, project
+        );
+
+        debug!(project = %project, url = %url, "listing Cloud SQL instances");
+
+        let resp = self
+            .http
+            .get(&url)
+            .bearer_auth(&admin_token.value)
+            .send()
+            .await?;
+
+        let parsed: InstancesListResponse = Self::decode_response(resp).await?;
+        Ok(parsed.items)
+    }
+
+    /// List recent backup runs for an instance (`backupRuns.list`).
+    pub async fn list_backup_runs(
+        &self,
+        instance: &InstanceConnectionName,
+        max_results: u32,
+    ) -> Result<Vec<BackupRun>> {
+        let admin_token = self.token_provider.token(&[SQL_ADMIN_SCOPE]).await?;
+        let url = format!(
+            "{}/sql/v1beta4/projects/{}/instances/{}/backupRuns?maxResults={}",
+            self.base_url,
+            instance.project(),
+            instance.name(),
+            max_results
+        );
+
+        debug!(instance = %instance, url = %url, "listing Cloud SQL backup runs");
+
+        let resp = self
+            .http
+            .get(&url)
+            .bearer_auth(&admin_token.value)
+            .send()
+            .await?;
+
+        let parsed: BackupRunsListResponse = Self::decode_response(resp).await?;
+        Ok(parsed.items)
+    }
+
     /// Request a short-lived ephemeral X.509 client certificate signed by Cloud SQL.
-    ///
-    /// When `iam_auth` is `true`, also fetches a `sqlservice.login` OAuth2 token and includes it
-    /// in the `access_token` field of the request body so the Cloud SQL server-side proxy can
-    /// perform automatic IAM database authentication.
-    ///
-    /// Returns the ephemeral certificate response along with the optional IAM login token
-    /// expiration timestamp (used to compute the refresh deadline).
     pub async fn generate_ephemeral_cert(
         &self,
         instance: &InstanceConnectionName,
