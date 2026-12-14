@@ -1,0 +1,32 @@
+[package]
+name = "cloud-sql-tokio-postgres"
+description = "Zero-copy tokio-postgres and deadpool integration for Google Cloud SQL via cloud-sql-connector"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[features]
+default = ["deadpool"]
+deadpool = ["dep:deadpool"]
+
+[dependencies]
+cloud-sql-connector.workspace = true
+deadpool = { workspace = true, optional = true, features = ["managed", "rt_tokio_1"] }
+thiserror.workspace = true
+tokio.workspace = true
+tokio-postgres.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+async-trait.workspace = true
+chrono.workspace = true
+rcgen.workspace = true
+rustls.workspace = true
+rustls-pemfile.workspace = true
+rustls-pki-types.workspace = true
+serde_json.workspace = true
+tokio-rustls.workspace = true
