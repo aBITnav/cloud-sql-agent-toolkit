@@ -52,17 +52,35 @@ async fn stdio_framing_and_http_bearer_auth() {
     assert!(reader.next_line().await.unwrap().is_none());
     io_task.await.unwrap();
 
-    // 2. Test Streamable HTTP Bearer auth & unauthenticated /healthz
+    // 2. Test Streamable HTTP Bearer auth, query-string path handling, 413 cap, and graceful shutdown
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let addr = listener.local_addr().unwrap();
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
     let srv_http = server.clone();
-    tokio::spawn(async move {
-        let _ = srv_http.serve_http_listener(listener).await;
+    let http_task = tokio::spawn(async move {
+        srv_http
+            .serve_http_with_shutdown(listener, async move {
+                let _ = shutdown_rx.await;
+            })
+            .await
+            .unwrap();
     });
 
-    // /healthz succeeds without Bearer token (Cloud Run startup probe)
-    let health = send_raw_http(addr, "GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
+    // /healthz?probe=1 succeeds without Bearer token (Cloud Run startup probe + query string)
+    let health = send_raw_http(
+        addr,
+        "GET /healthz?probe=1 HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    )
+    .await;
     assert!(health.starts_with("HTTP/1.1 200 OK"));
+
+    // Oversized Content-Length (> 2 MiB) -> 413 Payload Too Large (prevents OOM DoS)
+    let too_big = send_raw_http(
+        addr,
+        "POST /mcp HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5000000\r\n\r\n",
+    )
+    .await;
+    assert!(too_big.starts_with("HTTP/1.1 413 Payload Too Large"));
 
     // /mcp without Authorization header -> 401 Unauthorized
     let body = r#"{"jsonrpc":"2.0","id":10,"method":"ping"}"#;
@@ -77,11 +95,11 @@ async fn stdio_framing_and_http_bearer_auth() {
     .await;
     assert!(unauth.starts_with("HTTP/1.1 401 Unauthorized"));
 
-    // /mcp with valid Bearer token -> 200 OK
+    // /mcp?session=s1 with valid Bearer token -> 200 OK
     let authed = send_raw_http(
         addr,
         &format!(
-            "POST /mcp HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer super-secret-mcp-token\r\nContent-Length: {}\r\n\r\n{}",
+            "POST /mcp?session=s1 HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer super-secret-mcp-token\r\nContent-Length: {}\r\n\r\n{}",
             body.len(),
             body
         ),
@@ -89,6 +107,10 @@ async fn stdio_framing_and_http_bearer_auth() {
     .await;
     assert!(authed.starts_with("HTTP/1.1 200 OK"));
     assert!(authed.contains("\"id\":10"));
+
+    // Graceful shutdown resolves serve_http_with_shutdown cleanly
+    let _ = shutdown_tx.send(());
+    http_task.await.unwrap();
 
     dialer.close().await;
 }

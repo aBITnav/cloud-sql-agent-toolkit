@@ -266,6 +266,8 @@ async fn cargo_cloud_sql_doctor_ls_and_backup_verified_run_end_to_end() {
             readonly_locked: true,
             verify_backup: true,
             max_backup_age: Duration::from_secs(24 * 3600),
+            lint_path: None,
+            lint_fail_on_warning: false,
             cmd: vec![
                 "/bin/sh".to_string(),
                 "-c".to_string(),
@@ -280,11 +282,12 @@ async fn cargo_cloud_sql_doctor_ls_and_backup_verified_run_end_to_end() {
         RunOutcome::Completed {
             exit_code,
             backup_report,
+            ..
         } => {
             assert_eq!(exit_code, 0);
             assert!(backup_report.unwrap().safe);
         }
-        RunOutcome::BlockedByBackupGuard(r) => panic!("expected pass, blocked: {r:?}"),
+        other => panic!("expected pass, got: {other:?}"),
     }
 
     dialer.close().await;
@@ -330,6 +333,8 @@ async fn cargo_cloud_sql_verify_backup_blocks_unsafe_migration_before_spawning_c
             readonly_locked: false,
             verify_backup: true,
             max_backup_age: Duration::from_secs(24 * 3600),
+            lint_path: None,
+            lint_fail_on_warning: false,
             cmd: vec!["/usr/bin/false".to_string()],
         },
     )
@@ -341,9 +346,50 @@ async fn cargo_cloud_sql_verify_backup_blocks_unsafe_migration_before_spawning_c
             assert!(!report.safe);
             assert!(!report.issues.is_empty());
         }
-        RunOutcome::Completed { .. } => {
-            panic!("unsafe migration MUST be blocked before spawning child process")
+        other => {
+            panic!("unsafe migration MUST be blocked before spawning child process, got: {other:?}")
         }
+    }
+
+    // Also test --lint blocking a lock-hazard DDL migration before spawning child!
+    let tmp_dir = std::env::temp_dir().join(format!("csql_lint_test_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&tmp_dir);
+    let bad_mig = tmp_dir.join("001_unsafe.sql");
+    std::fs::write(
+        &bad_mig,
+        "CREATE INDEX idx_orders_status ON orders (status);\nALTER TABLE orders ALTER COLUMN amount TYPE NUMERIC(12,2);",
+    )
+    .unwrap();
+
+    let lint_outcome = execute_guarded_command(
+        &dialer,
+        &RunCommandOptions {
+            instance: "my-proj:us-central1:cli-pg".to_string(),
+            engine: EngineKind::Postgres,
+            user: "ci@my-proj.iam".to_string(),
+            password: None,
+            database: "orders".to_string(),
+            iam_auth: true,
+            ip_type: IpType::Public,
+            readonly_locked: false,
+            verify_backup: false,
+            max_backup_age: Duration::from_secs(24 * 3600),
+            lint_path: Some(bad_mig),
+            lint_fail_on_warning: false,
+            cmd: vec!["/usr/bin/false".to_string()],
+        },
+    )
+    .await
+    .unwrap();
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+
+    match lint_outcome {
+        RunOutcome::BlockedByMigrationLint(report) => {
+            assert!(!report.passed);
+            assert!(report.error_count >= 2);
+        }
+        other => panic!("expected BlockedByMigrationLint, got: {other:?}"),
     }
 
     dialer.close().await;

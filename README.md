@@ -84,9 +84,9 @@ Every capability in this workspace directly targets a recurring real-world pain 
 | **[`cloud-sql-tokio-postgres`](crates/cloud-sql-tokio-postgres)** | Drop-in `connect()`, `connect_readonly_locked()`, `connect_with_config()`, `deadpool` (`CloudSqlDeadpoolManager`), and `bb8` (`CloudSqlBb8Manager`) managed pools. | **Zero-copy** (`Config::connect_raw`) |
 | **[`cloud-sql-sqlx`](crates/cloud-sql-sqlx)** | `CloudSqlPgPool` & `CloudSqlMySqlPool` (`Deref<Target = sqlx::Pool<_>>`) with `.cloud_run_defaults()`, `.readonly_locked()`, and `.close_on_sigterm()`. | Owned in-process `127.0.0.1:0` bridge |
 | **[`cloud-sql-sea-orm`](crates/cloud-sql-sea-orm)** | `CloudSqlSeaOrmConnection` (`Deref<Target = sea_orm::DatabaseConnection>`) for PostgreSQL & MySQL with Cloud Run & read-only presets. | Wraps `cloud-sql-sqlx` |
-| **[`cloud-sql-guard`](crates/cloud-sql-guard)** | Defense-in-depth agent SQL safety for **PostgreSQL & MySQL**: irreversible `-c cloudsql_session_read_only=locked`, `sqlparser` AST gate, pre-flight `EXPLAIN` cost & full-scan gate, PII redaction, columnar token budgeter, W3C `sqlcommenter` Query Insights attribution, and `BEGIN…ROLLBACK` dry-runs. | `SafePgExecutor` & `SafeMySqlExecutor` |
-| **[`cloud-sql-mcp`](crates/cloud-sql-mcp)** | Native zero-sidecar Rust **MCP (2025-03-26)** server (`stdio` + Streamable HTTP `POST /mcp` with constant-time Bearer auth + `GET /healthz`) and embeddable `CloudSqlToolbox` (Postgres & MySQL, `--discover-replicas`, `--require-replica`, SA impersonation). | `cloud-sql-mcp` binary + distroless `Dockerfile` |
-| **[`cargo-cloud-sql`](crates/cargo-cloud-sql)** | Zero-proxy Cargo subcommand solving `cargo sqlx prepare`, `run --verify-backup` (PITR/backup safety guard), `doctor --json`, `ls --json`, and local `proxy`. | `cargo cloud-sql <cmd>` CLI |
+| **[`cloud-sql-guard`](crates/cloud-sql-guard)** | **AI Database Firewall & Safety Engine** for **PostgreSQL & MySQL**: irreversible `-c cloudsql_session_read_only=locked`, `sqlparser` AST gate, declarative table/schema allow/deny lists, mandatory AST tenant scoping, indirect prompt-injection sanitizer, per-agent QPM/row quotas, JSONL audit trail, `EXPLAIN` cost gate, PII redaction, token budgeter, W3C `sqlcommenter`, zero-downtime migration lock linter (`MIG001`–`MIG008`), schema diff, Query Insights & Index Advisor, and `BEGIN…ROLLBACK` dry-runs. | `SafePgExecutor` & `SafeMySqlExecutor` |
+| **[`cloud-sql-mcp`](crates/cloud-sql-mcp)** | Native zero-sidecar Rust **MCP (2025-03-26)** server (9 tools including `lint_migration` & `diagnose_performance`) **+ Stateless Serverless HTTP Data API** (`POST /v1/query`, `POST /v1/batch`, TTL-cached declarative `POST /v1/endpoints/<name>`) over `stdio` or HTTP with constant-time Bearer auth, `--policy-file`, `--audit-log`, `--discover-replicas`, `--require-replica`, and SA impersonation. | `cloud-sql-mcp` binary + ~15 MB distroless `Dockerfile` |
+| **[`cargo-cloud-sql`](crates/cargo-cloud-sql)** | Zero-proxy Cargo CLI: `prepare`, `run --lint --verify-backup`, `lint` (live-aware lock-hazard DDL linter), `diff` (zero-proxy schema drift), `insights` (slow queries & index advisor), `pull-sample` (PII-scrubbed local SQLite/JSON snapshots), `doctor --json`, `ls --json`, and local `proxy`. | `cargo cloud-sql <cmd>` CLI |
 
 ---
 
@@ -193,6 +193,16 @@ cargo cloud-sql run -i my-proj:us-central1:prod-pg --iam --user ci@my-proj.iam -
 
 # Structured machine-readable diagnostics for humans, CI, and AI coding agents:
 cargo cloud-sql doctor -i my-proj:us-central1:prod-pg --iam --json
+
+# Live-aware zero-downtime migration lock linter & zero-proxy schema diff:
+cargo cloud-sql lint migrations/ -i my-proj:us-central1:prod-pg --iam
+cargo cloud-sql diff --source my-proj:us-central1:staging-pg --target my-proj:us-central1:prod-pg --iam
+
+# PlanetScale-style Query Insights & Index Advisor (locked read-only):
+cargo cloud-sql insights -i my-proj:us-central1:prod-pg --iam
+
+# Pull a PII-scrubbed local SQLite sample DB for offline dev & agent testing:
+cargo cloud-sql pull-sample -i my-proj:us-central1:prod-pg --iam --rows 200 --out ./dev_sample.sqlite
 ```
 
 ---

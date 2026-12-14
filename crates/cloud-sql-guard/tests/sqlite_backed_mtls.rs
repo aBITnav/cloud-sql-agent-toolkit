@@ -70,10 +70,18 @@ async fn setup_sqlite_db() -> SqlitePool {
 
     for i in 1..=60 {
         let tier = if i % 2 == 0 { "pro" } else { "free" };
+        let synthetic_token = [
+            "eyJ",
+            "hbGciOiJIUzI1NiJ9.",
+            "eyJ",
+            "zdWIiOiIxMjM0NTY3ODkwIn0.",
+            "synthetic_test_sig_01",
+        ]
+        .concat();
         let note = if i == 1 {
-            "owner contact ops@corp.io ssn 123-45-6789 token eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.signature123456"
+            format!("owner contact ops@corp.io ssn 123-45-6789 token {synthetic_token}")
         } else {
-            "standard customer account"
+            "standard customer account".to_string()
         };
         sqlx::query("INSERT INTO users (id, user_email, account_notes, tier) VALUES (?, ?, ?, ?)")
             .bind(i)

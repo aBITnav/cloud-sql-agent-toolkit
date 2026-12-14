@@ -30,6 +30,7 @@ tracing-subscriber.workspace = true
 [dev-dependencies]
 chrono.workspace = true
 rcgen.workspace = true
+reqwest.workspace = true
 rustls.workspace = true
 rustls-pemfile.workspace = true
 rustls-pki-types.workspace = true
