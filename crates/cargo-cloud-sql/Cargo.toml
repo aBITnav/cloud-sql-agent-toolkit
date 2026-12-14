@@ -1,6 +1,7 @@
 [package]
 name = "cargo-cloud-sql"
 description = "Zero-proxy Cargo subcommand for Google Cloud SQL: sqlx prepare, backup-verified migrations, structured doctor diagnostics, and ephemeral mTLS+IAM tunnels"
+readme = "README.md"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

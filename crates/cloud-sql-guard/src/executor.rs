@@ -7,7 +7,7 @@
 //! 6. Progressive schema discovery (`list_tables`, `describe_table`), and
 //! 7. Opt-in transactional dry-run validation (`BEGIN ... ROLLBACK`).
 
-use cloud_sql_connector::{format_postgres_iam_user, DialOptions, Dialer};
+use cloud_sql_connector::{format_postgres_iam_user, DialOptions, Dialer, ReplicaRouter};
 use cloud_sql_tokio_postgres::connect_with_config;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -105,6 +105,7 @@ pub struct DryRunResult {
 pub struct SafePgExecutor {
     dialer: Dialer,
     instance: String,
+    replica_router: Option<ReplicaRouter>,
     user: String,
     password: Option<String>,
     dbname: String,
@@ -125,6 +126,7 @@ impl SafePgExecutor {
         Self {
             dialer,
             instance: instance.into(),
+            replica_router: None,
             user: user.into(),
             password: None,
             dbname: dbname.into(),
@@ -132,6 +134,14 @@ impl SafePgExecutor {
             config: GuardConfig::default(),
             redactor: PiiRedactor::new(),
         }
+    }
+
+    /// Route all read-only queries (`query_readonly`, `explain_query`, `list_tables`,
+    /// `describe_table`) through a [`ReplicaRouter`] so AI agent analytics stay isolated from
+    /// the write primary.
+    pub fn with_replica_router(mut self, router: ReplicaRouter) -> Self {
+        self.replica_router = Some(router);
+        self
     }
 
     /// Set a database password (omit when using IAM database authentication).
@@ -173,7 +183,16 @@ impl SafePgExecutor {
         &self.instance
     }
 
-    async fn connect_client(&self, policy: &SessionPolicy) -> Result<Client> {
+    async fn connect_client(&self, policy: &SessionPolicy, use_replica: bool) -> Result<Client> {
+        let target_instance = if use_replica {
+            match &self.replica_router {
+                Some(router) => router.select_read_target().await?,
+                None => self.instance.clone(),
+            }
+        } else {
+            self.instance.clone()
+        };
+
         let mut pg_cfg = Config::new();
         let formatted_user = if self.password.is_none() {
             format_postgres_iam_user(&self.user)
@@ -188,7 +207,8 @@ impl SafePgExecutor {
         pg_cfg.options(policy.postgres_startup_options());
 
         let (client, connection) =
-            connect_with_config(&self.dialer, &self.instance, &pg_cfg, &self.dial_options).await?;
+            connect_with_config(&self.dialer, &target_instance, &pg_cfg, &self.dial_options)
+                .await?;
 
         tokio::spawn(async move {
             if let Err(err) = connection.await {
@@ -224,7 +244,9 @@ impl SafePgExecutor {
             });
         }
 
-        let client = self.connect_client(&self.config.session_policy).await?;
+        let client = self
+            .connect_client(&self.config.session_policy, true)
+            .await?;
         self.explain_on_client(&client, sql).await
     }
 
@@ -256,7 +278,9 @@ impl SafePgExecutor {
     /// 5. PII redaction + compact token-budgeted columnar output
     pub async fn query_readonly(&self, sql: &str) -> Result<GuardedQueryResult> {
         let classification = validate_readonly_sql(sql, self.config.dialect)?;
-        let client = self.connect_client(&self.config.session_policy).await?;
+        let client = self
+            .connect_client(&self.config.session_policy, true)
+            .await?;
 
         let explain_verdict =
             if self.config.enable_explain_gate && classification == SqlClassification::ReadOnly {
@@ -303,7 +327,9 @@ impl SafePgExecutor {
     /// Progressive schema discovery: list tables in `schema` (defaults to all non-system schemas)
     /// with approximate row counts and sizes—avoiding full-schema token blowups.
     pub async fn list_tables(&self, schema: Option<&str>) -> Result<Vec<TableSummary>> {
-        let client = self.connect_client(&self.config.session_policy).await?;
+        let client = self
+            .connect_client(&self.config.session_policy, true)
+            .await?;
         let filter = match schema {
             Some(s) => {
                 let escaped = s.replace('\'', "''");
@@ -342,7 +368,9 @@ impl SafePgExecutor {
 
     /// Progressive schema discovery: return columns and indexes for a single `(schema, table)`.
     pub async fn describe_table(&self, schema: &str, table: &str) -> Result<TableSchema> {
-        let client = self.connect_client(&self.config.session_policy).await?;
+        let client = self
+            .connect_client(&self.config.session_policy, true)
+            .await?;
         let s_esc = schema.replace('\'', "''");
         let t_esc = table.replace('\'', "''");
 
@@ -408,7 +436,9 @@ impl SafePgExecutor {
         }
 
         let classification = classify_sql(sql, self.config.dialect)?;
-        let client = self.connect_client(&SessionPolicy::standard()).await?;
+        let client = self
+            .connect_client(&SessionPolicy::standard(), false)
+            .await?;
 
         client
             .batch_execute("BEGIN; SET LOCAL lock_timeout = '2s';")

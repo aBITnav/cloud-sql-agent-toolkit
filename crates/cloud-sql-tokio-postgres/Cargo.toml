@@ -1,6 +1,7 @@
 [package]
 name = "cloud-sql-tokio-postgres"
 description = "Zero-copy tokio-postgres and deadpool integration for Google Cloud SQL via cloud-sql-connector"
+readme = "README.md"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

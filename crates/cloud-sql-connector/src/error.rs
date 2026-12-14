@@ -46,6 +46,10 @@ pub enum ErrorCode {
     CsqlDialerClosed,
     /// Pre-migration backup/PITR safety verification failed.
     CsqlBackupNotReady,
+    /// Custom domain DNS TXT lookup failed to resolve a Cloud SQL instance connection name.
+    CsqlDnsResolutionFailed,
+    /// No healthy read replica was available while `require_replica` fail-closed mode was active.
+    CsqlNoReplicaAvailable,
 }
 
 impl fmt::Display for ErrorCode {
@@ -189,6 +193,26 @@ pub enum Error {
         /// Why the backup readiness check failed.
         reason: String,
     },
+
+    /// Custom domain DNS TXT resolution failed to return a valid `project:region:instance` record.
+    #[error("failed to resolve Cloud SQL DNS TXT record for '{domain}': {reason}")]
+    DnsResolution {
+        /// Custom domain name queried.
+        domain: String,
+        /// Resolution failure details.
+        reason: String,
+    },
+
+    /// No healthy read replica could be dialed while `require_replica` fail-closed mode was enabled.
+    #[error(
+        "no healthy read replica available for primary '{primary}' (attempted: {attempted:?})"
+    )]
+    NoReplicaAvailable {
+        /// Primary instance connection name.
+        primary: String,
+        /// Replicas attempted (empty if none configured/discovered).
+        attempted: Vec<String>,
+    },
 }
 
 impl Error {
@@ -211,6 +235,8 @@ impl Error {
             Error::RefreshFailed { .. } => ErrorCode::CsqlRefreshFailed,
             Error::Closed => ErrorCode::CsqlDialerClosed,
             Error::BackupNotReady { .. } => ErrorCode::CsqlBackupNotReady,
+            Error::DnsResolution { .. } => ErrorCode::CsqlDnsResolutionFailed,
+            Error::NoReplicaAvailable { .. } => ErrorCode::CsqlNoReplicaAvailable,
         }
     }
 
@@ -218,9 +244,11 @@ impl Error {
     pub fn retryable(&self) -> bool {
         match self {
             Error::AdminApi { status, .. } => *status == 429 || *status >= 500,
-            Error::Http(_) | Error::Io(_) | Error::DialTimeout { .. } | Error::TlsHandshake(_) => {
-                true
-            }
+            Error::Http(_)
+            | Error::Io(_)
+            | Error::DialTimeout { .. }
+            | Error::TlsHandshake(_)
+            | Error::DnsResolution { .. } => true,
             _ => false,
         }
     }
@@ -273,6 +301,20 @@ impl Error {
                 ),
                 command: Some("gcloud sql backups create --instance=<INSTANCE> --project=<PROJECT>".to_string()),
                 docs_url: Some("https://cloud.google.com/sql/docs/postgres/backup-recovery/backups".to_string()),
+            }),
+            Error::DnsResolution { domain, .. } => Some(Remediation {
+                summary: format!(
+                    "Verify a private DNS TXT record exists for '{domain}' containing a valid 'project:region:instance' Cloud SQL connection name."
+                ),
+                command: Some(format!("dig +short TXT {domain}")),
+                docs_url: Some("https://cloud.google.com/sql/docs/postgres/connect-instance-auth-proxy#dns".to_string()),
+            }),
+            Error::NoReplicaAvailable { primary, .. } => Some(Remediation {
+                summary: format!(
+                    "Create or pass at least one healthy read replica for '{primary}', or disable require_replica to permit fallback."
+                ),
+                command: Some("gcloud sql instances create <REPLICA> --master-instance-name=<PRIMARY>".to_string()),
+                docs_url: Some("https://cloud.google.com/sql/docs/postgres/replication/create-replica".to_string()),
             }),
             _ => None,
         }

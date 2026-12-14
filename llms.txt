@@ -1,0 +1,41 @@
+# cloud-sql-rust-connector — AI Agent & Developer Reference (llms.txt)
+
+> Native async Rust connector, engine-locked AI agent guardrail engine, MCP 2025-03-26 server, and zero-proxy Cargo CLI for Google Cloud SQL (PostgreSQL & MySQL).
+
+## Workspace Crates
+
+- `cloud-sql-connector`: Core mTLS 1.3 + Automatic IAM async dialer, ADC & Service Account Impersonation (`ImpersonatedTokenProvider`), DNS TXT Advanced DR failover (`DnsTxtResolver`), `ReplicaRouter` (fail-closed `--require-replica`), structured `CSQL_*` diagnostics (`dialer.diagnose()`), and pre-migration backup/PITR verification (`dialer.verify_backup_safety()`).
+- `cloud-sql-tokio-postgres`: Zero-copy `tokio-postgres` (`connect_raw`) + `connect_readonly_locked` + `deadpool` managed pool.
+- `cloud-sql-sqlx`: `CloudSqlPgPool` & `CloudSqlMySqlPool` (`Deref<Target = sqlx::Pool<_>>`) with `.cloud_run_defaults()`, `.readonly_locked()`, and `.close_on_sigterm()`.
+- `cloud-sql-sea-orm`: `CloudSqlSeaOrmConnection` (`Deref<Target = sea_orm::DatabaseConnection>`) for PostgreSQL & MySQL.
+- `cloud-sql-guard`: Agent-safe `SafePgExecutor` & `SafeMySqlExecutor` enforcing `-c cloudsql_session_read_only=locked` (`SQLSTATE 25006`), `sqlparser` AST read-only validation, pre-flight `EXPLAIN (FORMAT JSON)` cost & SeqScan gates, PII redaction, token-budgeted columnar JSON, W3C `sqlcommenter` Query Insights tags, and `BEGIN…ROLLBACK` dry-runs.
+- `cloud-sql-mcp`: Zero-sidecar Rust MCP server (`stdio` + Streamable HTTP `POST /mcp` with Bearer auth + `GET /healthz`).
+- `cargo-cloud-sql`: Zero-proxy Cargo CLI (`cargo cloud-sql prepare`, `run --verify-backup`, `doctor --json`, `ls --json`, `proxy`).
+
+## Recommended Commands for Coding Agents
+
+```bash
+# 1. Diagnose connectivity / IAM flags / PITR before debugging blindly:
+cargo cloud-sql doctor -i PROJECT:REGION:INSTANCE --iam --json
+
+# 2. Refresh sqlx offline query metadata (.sqlx/) without cloud-sql-proxy:
+cargo cloud-sql prepare -i PROJECT:REGION:INSTANCE --iam --user SA@PROJECT.iam --db DBNAME
+
+# 3. Run migrations with mandatory pre-flight backup & PITR verification (exits 2 if unsafe):
+cargo cloud-sql run -i PROJECT:REGION:INSTANCE --iam --user SA@PROJECT.iam --db DBNAME \
+  --verify-backup --max-backup-age 24h -- sqlx migrate run
+
+# 4. Run read-only tests inside Cloud SQL's irreversible engine lock:
+cargo cloud-sql run -i PROJECT:REGION:INSTANCE --iam --readonly-locked --db DBNAME -- cargo test
+
+# 5. Start local stdio MCP server pinned to read replicas:
+cloud-sql-mcp -i PROJECT:REGION:INSTANCE --discover-replicas --require-replica \
+  --user agent-ro@PROJECT.iam --db DBNAME --iam --agent-name coding-agent
+```
+
+## Critical Cloud SQL Rules
+
+- Always set `sslmode=disable` on the inner database driver when tunneling over `LocalProxy` / `cloud-sql-sqlx` / `cloud-sql-sea-orm` (the outer mTLS 1.3 tunnel on port 3307 already encrypts and authenticates the stream).
+- PostgreSQL IAM service account usernames strip `.gserviceaccount.com` (`sa@proj.iam.gserviceaccount.com` -> `sa@proj.iam`).
+- MySQL IAM usernames strip `@domain` (`sa@proj.iam.gserviceaccount.com` -> `sa`).
+- On Cloud Run, always use `RefreshStrategy::Lazy` + `min_connections(0)` + `max_lifetime(50m)` (via `Dialer::cloud_run_builder()` and `.cloud_run_defaults()`).

@@ -1,4 +1,4 @@
-//! Framework-agnostic Rust agent tool registry for Google Cloud SQL.
+//! Framework-agnostic Rust agent tool registry for Google Cloud SQL (PostgreSQL & MySQL).
 //!
 //! [`CloudSqlToolbox`] powers [`crate::McpServer`] and can also be embedded directly inside
 //! Rust AI agent loops (`rig-core`, `adk-rust`, or custom Tokio agents) with zero subprocess
@@ -7,10 +7,32 @@
 use std::sync::Arc;
 
 use cloud_sql_connector::{DiagOptions, Dialer};
-use cloud_sql_guard::{GuardError, SafePgExecutor};
+use cloud_sql_guard::{GuardError, SafeMySqlExecutor, SafePgExecutor};
 use serde_json::{json, Value};
 
 use crate::protocol::{McpCallResult, McpToolDefinition};
+
+#[derive(Debug)]
+enum GuardedBackend {
+    Postgres(SafePgExecutor),
+    Mysql(SafeMySqlExecutor),
+}
+
+impl GuardedBackend {
+    fn instance(&self) -> &str {
+        match self {
+            GuardedBackend::Postgres(e) => e.instance(),
+            GuardedBackend::Mysql(e) => e.instance(),
+        }
+    }
+
+    fn allow_dry_run(&self) -> bool {
+        match self {
+            GuardedBackend::Postgres(e) => e.guard_config().allow_dry_run,
+            GuardedBackend::Mysql(e) => e.guard_config().allow_dry_run,
+        }
+    }
+}
 
 /// Embeddable, guardrailed Cloud SQL agent toolbox exposing progressive schema discovery,
 /// pre-flight `EXPLAIN` cost analysis, engine-locked read-only SQL execution, diagnostics,
@@ -18,7 +40,7 @@ use crate::protocol::{McpCallResult, McpToolDefinition};
 #[derive(Clone, Debug)]
 pub struct CloudSqlToolbox {
     dialer: Dialer,
-    executor: Option<Arc<SafePgExecutor>>,
+    backend: Option<Arc<GuardedBackend>>,
 }
 
 impl CloudSqlToolbox {
@@ -27,7 +49,16 @@ impl CloudSqlToolbox {
         let dialer = executor.dialer().clone();
         Self {
             dialer,
-            executor: Some(Arc::new(executor)),
+            backend: Some(Arc::new(GuardedBackend::Postgres(executor))),
+        }
+    }
+
+    /// Create a toolbox bound to a target MySQL [`SafeMySqlExecutor`].
+    pub fn with_mysql_executor(executor: SafeMySqlExecutor) -> Self {
+        let dialer = executor.dialer().clone();
+        Self {
+            dialer,
+            backend: Some(Arc::new(GuardedBackend::Mysql(executor))),
         }
     }
 
@@ -36,7 +67,7 @@ impl CloudSqlToolbox {
     pub fn dialer_only(dialer: Dialer) -> Self {
         Self {
             dialer,
-            executor: None,
+            backend: None,
         }
     }
 
@@ -65,7 +96,7 @@ impl CloudSqlToolbox {
                     "properties": {
                         "instance": {
                             "type": "string",
-                            "description": "Cloud SQL instance connection name (project:region:instance). Defaults to the configured instance if omitted."
+                            "description": "Cloud SQL instance connection name (project:region:instance) or DNS TXT alias. Defaults to the configured instance if omitted."
                         },
                         "iam_auth": {
                             "type": "boolean",
@@ -80,7 +111,7 @@ impl CloudSqlToolbox {
             },
         ];
 
-        if let Some(exec) = &self.executor {
+        if let Some(backend) = &self.backend {
             tools.extend([
                 McpToolDefinition {
                     name: "list_tables".to_string(),
@@ -90,20 +121,20 @@ impl CloudSqlToolbox {
                         "properties": {
                             "schema": {
                                 "type": "string",
-                                "description": "Optional PostgreSQL schema name (e.g., 'public'). Omit to list all non-system schemas."
+                                "description": "Optional schema/database name (e.g., 'public' for Postgres). Omit for default."
                             }
                         }
                     }),
                 },
                 McpToolDefinition {
                     name: "describe_table".to_string(),
-                    description: "Inspect columns, data types, nullability, defaults, and indexes for a single PostgreSQL table.".to_string(),
+                    description: "Inspect columns, data types, nullability, defaults, and indexes for a single database table.".to_string(),
                     input_schema: json!({
                         "type": "object",
                         "properties": {
                             "schema": {
                                 "type": "string",
-                                "description": "Schema name (defaults to 'public')."
+                                "description": "Schema/database name (defaults to 'public' for Postgres or connected database for MySQL)."
                             },
                             "table": {
                                 "type": "string",
@@ -115,7 +146,7 @@ impl CloudSqlToolbox {
                 },
                 McpToolDefinition {
                     name: "explain_query".to_string(),
-                    description: "Run PostgreSQL EXPLAIN (FORMAT JSON) on a read-only SELECT query to check estimated cost, row count, sequential scans, and optimization hints before executing.".to_string(),
+                    description: "Run EXPLAIN (FORMAT JSON) on a read-only SELECT query to check estimated cost, row count, full-table scans, and optimization hints before executing.".to_string(),
                     input_schema: json!({
                         "type": "object",
                         "properties": {
@@ -129,7 +160,7 @@ impl CloudSqlToolbox {
                 },
                 McpToolDefinition {
                     name: "query_readonly".to_string(),
-                    description: "Execute a single read-only SQL query over mTLS 1.3 inside Cloud SQL's engine-locked read-only session (cloudsql_session_read_only=locked) with EXPLAIN cost gating, PII redaction, SQLCommenter attribution, and token-budgeted columnar output.".to_string(),
+                    description: "Execute a single read-only SQL query over mTLS 1.3 inside an engine-locked read-only session with EXPLAIN cost gating, PII redaction, SQLCommenter attribution, and token-budgeted columnar output.".to_string(),
                     input_schema: json!({
                         "type": "object",
                         "properties": {
@@ -143,16 +174,16 @@ impl CloudSqlToolbox {
                 },
             ]);
 
-            if exec.guard_config().allow_dry_run {
+            if backend.allow_dry_run() {
                 tools.push(McpToolDefinition {
                     name: "dry_run_migration".to_string(),
-                    description: "Validate DDL or DML migration SQL inside a PostgreSQL transaction that is unconditionally rolled back (BEGIN ... ROLLBACK), leaving zero persistent state changes.".to_string(),
+                    description: "Validate SQL inside a transaction that is unconditionally rolled back (BEGIN ... ROLLBACK), leaving zero persistent state changes.".to_string(),
                     input_schema: json!({
                         "type": "object",
                         "properties": {
                             "sql": {
                                 "type": "string",
-                                "description": "DDL or DML SQL statement(s) to dry-run inside a rolled-back transaction."
+                                "description": "SQL statement(s) to dry-run inside a rolled-back transaction."
                             }
                         },
                         "required": ["sql"]
@@ -219,7 +250,7 @@ impl CloudSqlToolbox {
             .get("instance")
             .and_then(Value::as_str)
             .map(str::to_string)
-            .or_else(|| self.executor.as_ref().map(|e| e.instance().to_string()));
+            .or_else(|| self.backend.as_ref().map(|b| b.instance().to_string()));
 
         let Some(instance) = instance else {
             return McpCallResult::json_err(
@@ -245,79 +276,88 @@ impl CloudSqlToolbox {
     }
 
     async fn handle_list_tables(&self, args: &Value) -> McpCallResult {
-        let Some(exec) = &self.executor else {
-            return McpCallResult::json_err(
-                &json!({ "error": "no PostgreSQL instance configured" }),
-            );
+        let Some(backend) = &self.backend else {
+            return McpCallResult::json_err(&json!({ "error": "no database instance configured" }));
         };
         let schema = args.get("schema").and_then(Value::as_str);
-        match exec.list_tables(schema).await {
+        let res = match backend.as_ref() {
+            GuardedBackend::Postgres(e) => e.list_tables(schema).await,
+            GuardedBackend::Mysql(e) => e.list_tables(schema).await,
+        };
+        match res {
             Ok(tables) => McpCallResult::json_ok(&json!({ "tables": tables })),
             Err(err) => guard_err_to_mcp(err),
         }
     }
 
     async fn handle_describe_table(&self, args: &Value) -> McpCallResult {
-        let Some(exec) = &self.executor else {
-            return McpCallResult::json_err(
-                &json!({ "error": "no PostgreSQL instance configured" }),
-            );
+        let Some(backend) = &self.backend else {
+            return McpCallResult::json_err(&json!({ "error": "no database instance configured" }));
         };
         let Some(table) = args.get("table").and_then(Value::as_str) else {
             return McpCallResult::json_err(
                 &json!({ "error": "missing required argument 'table'" }),
             );
         };
-        let schema = args
-            .get("schema")
-            .and_then(Value::as_str)
-            .unwrap_or("public");
-        match exec.describe_table(schema, table).await {
+        let schema = args.get("schema").and_then(Value::as_str);
+        let res = match backend.as_ref() {
+            GuardedBackend::Postgres(e) => {
+                e.describe_table(schema.unwrap_or("public"), table).await
+            }
+            GuardedBackend::Mysql(e) => e.describe_table(schema, table).await,
+        };
+        match res {
             Ok(desc) => McpCallResult::json_ok(&desc),
             Err(err) => guard_err_to_mcp(err),
         }
     }
 
     async fn handle_explain_query(&self, args: &Value) -> McpCallResult {
-        let Some(exec) = &self.executor else {
-            return McpCallResult::json_err(
-                &json!({ "error": "no PostgreSQL instance configured" }),
-            );
+        let Some(backend) = &self.backend else {
+            return McpCallResult::json_err(&json!({ "error": "no database instance configured" }));
         };
         let Some(sql) = args.get("sql").and_then(Value::as_str) else {
             return McpCallResult::json_err(&json!({ "error": "missing required argument 'sql'" }));
         };
-        match exec.explain_query(sql).await {
+        let res = match backend.as_ref() {
+            GuardedBackend::Postgres(e) => e.explain_query(sql).await,
+            GuardedBackend::Mysql(e) => e.explain_query(sql).await,
+        };
+        match res {
             Ok(verdict) => McpCallResult::json_ok(&verdict),
             Err(err) => guard_err_to_mcp(err),
         }
     }
 
     async fn handle_query_readonly(&self, args: &Value) -> McpCallResult {
-        let Some(exec) = &self.executor else {
-            return McpCallResult::json_err(
-                &json!({ "error": "no PostgreSQL instance configured" }),
-            );
+        let Some(backend) = &self.backend else {
+            return McpCallResult::json_err(&json!({ "error": "no database instance configured" }));
         };
         let Some(sql) = args.get("sql").and_then(Value::as_str) else {
             return McpCallResult::json_err(&json!({ "error": "missing required argument 'sql'" }));
         };
-        match exec.query_readonly(sql).await {
+        let res = match backend.as_ref() {
+            GuardedBackend::Postgres(e) => e.query_readonly(sql).await,
+            GuardedBackend::Mysql(e) => e.query_readonly(sql).await,
+        };
+        match res {
             Ok(result) => McpCallResult::json_ok(&result),
             Err(err) => guard_err_to_mcp(err),
         }
     }
 
     async fn handle_dry_run(&self, args: &Value) -> McpCallResult {
-        let Some(exec) = &self.executor else {
-            return McpCallResult::json_err(
-                &json!({ "error": "no PostgreSQL instance configured" }),
-            );
+        let Some(backend) = &self.backend else {
+            return McpCallResult::json_err(&json!({ "error": "no database instance configured" }));
         };
         let Some(sql) = args.get("sql").and_then(Value::as_str) else {
             return McpCallResult::json_err(&json!({ "error": "missing required argument 'sql'" }));
         };
-        match exec.dry_run_sql(sql).await {
+        let res = match backend.as_ref() {
+            GuardedBackend::Postgres(e) => e.dry_run_sql(sql).await,
+            GuardedBackend::Mysql(e) => e.dry_run_sql(sql).await,
+        };
+        match res {
             Ok(res) => {
                 if res.valid {
                     McpCallResult::json_ok(&res)

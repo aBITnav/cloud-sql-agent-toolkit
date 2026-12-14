@@ -46,6 +46,10 @@ impl From<EngineArg> for EngineKind {
     about = "Zero-proxy Cargo subcommand for Google Cloud SQL: sqlx prepare, backup-verified migrations, structured doctor diagnostics, and ephemeral mTLS+IAM tunnels"
 )]
 struct Cli {
+    /// Impersonate a target GCP service account without static JSON key files.
+    #[arg(long, global = true, env = "CLOUDSQL_IMPERSONATE_SA")]
+    impersonate_service_account: Option<String>,
+
     /// Override the Cloud SQL Admin API base URL (advanced / testing).
     #[arg(long, global = true, hide = true, env = "CLOUDSQL_ADMIN_API_URL")]
     admin_api_url: Option<String>,
@@ -209,6 +213,9 @@ async fn build_dialer(
         .with_refresh_strategy(strategy)
         .with_user_agent_suffix("cargo-cloud-sql");
 
+    if let Some(sa) = &cli.impersonate_service_account {
+        builder = builder.with_impersonate_service_account(sa);
+    }
     if let Some(url) = &cli.admin_api_url {
         builder = builder.with_admin_api_base_url(url);
     }

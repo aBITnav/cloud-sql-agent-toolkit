@@ -1,6 +1,7 @@
 [package]
 name = "cloud-sql-connector"
-description = "Native async Rust connector for Google Cloud SQL with mTLS 1.3, ephemeral certificates, and automatic IAM database authentication"
+description = "Native async Rust connector for Google Cloud SQL with mTLS 1.3, ephemeral certificates, automatic IAM auth, SA impersonation, DNS failover, and read-replica routing"
+readme = "README.md"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -10,13 +11,15 @@ keywords.workspace = true
 categories.workspace = true
 
 [features]
-default = ["gcp-adc"]
+default = ["gcp-adc", "dns-resolution"]
 gcp-adc = ["dep:gcp_auth"]
+dns-resolution = ["dep:hickory-resolver"]
 
 [dependencies]
 async-trait.workspace = true
 chrono.workspace = true
 gcp_auth = { workspace = true, optional = true }
+hickory-resolver = { workspace = true, optional = true }
 rand.workspace = true
 reqwest.workspace = true
 rsa.workspace = true

@@ -22,6 +22,8 @@ pub mod budget;
 pub mod error;
 pub mod executor;
 pub mod explain;
+#[cfg(feature = "mysql")]
+pub mod mysql_executor;
 pub mod policy;
 pub mod telemetry;
 
@@ -33,5 +35,7 @@ pub use executor::{
     TableSummary,
 };
 pub use explain::{evaluate_explain_json, ExplainVerdict, SeqScanFinding};
+#[cfg(feature = "mysql")]
+pub use mysql_executor::{evaluate_mysql_explain_json, SafeMySqlExecutor};
 pub use policy::{GuardConfig, SessionPolicy, SqlDialectKind};
 pub use telemetry::{append_sqlcommenter, AgentContext};

@@ -1,6 +1,7 @@
 [package]
 name = "cloud-sql-mcp"
 description = "Native zero-sidecar Rust MCP (Model Context Protocol) server and agent tool registry for Google Cloud SQL over mTLS 1.3 + IAM"
+readme = "README.md"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

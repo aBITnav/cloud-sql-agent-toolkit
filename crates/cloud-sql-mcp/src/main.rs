@@ -2,8 +2,10 @@ use std::net::SocketAddr;
 use std::time::Duration;
 
 use clap::{Parser, ValueEnum};
-use cloud_sql_connector::{Dialer, IpType, RefreshStrategy};
-use cloud_sql_guard::{AgentContext, GuardConfig, SafePgExecutor, SessionPolicy};
+use cloud_sql_connector::{Dialer, IpType, RefreshStrategy, ReplicaRouter};
+use cloud_sql_guard::{
+    AgentContext, GuardConfig, SafeMySqlExecutor, SafePgExecutor, SessionPolicy,
+};
 use cloud_sql_mcp::{CloudSqlToolbox, McpServer};
 use tracing_subscriber::EnvFilter;
 
@@ -32,19 +34,42 @@ impl From<IpArg> for IpType {
     }
 }
 
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum EngineArg {
+    Postgres,
+    Mysql,
+}
+
 #[derive(Debug, Parser)]
 #[command(
     name = "cloud-sql-mcp",
     version,
-    about = "Native zero-sidecar Rust MCP server for Google Cloud SQL (mTLS 1.3 + IAM + engine-locked agent guardrails)"
+    about = "Native zero-sidecar Rust MCP server for Google Cloud SQL (PostgreSQL & MySQL, mTLS 1.3 + IAM + engine-locked agent guardrails)"
 )]
 struct Cli {
-    /// Target Cloud SQL instance connection name (project:region:instance).
+    /// Target Cloud SQL instance connection name (project:region:instance) or DNS TXT alias.
     /// Omit to run in Admin-API-only discovery & diagnostics mode.
     #[arg(short, long, env = "CLOUDSQL_INSTANCE")]
     instance: Option<String>,
 
-    /// PostgreSQL username (IAM email or service account; .gserviceaccount.com auto-stripped).
+    /// Comma-separated read replica connection names for routing AI agent read-only queries away
+    /// from the primary write instance.
+    #[arg(long, env = "CLOUDSQL_REPLICAS", value_delimiter = ',')]
+    replicas: Vec<String>,
+
+    /// Automatically discover attached read replicas from Cloud SQL Admin API.
+    #[arg(long, env = "CLOUDSQL_DISCOVER_REPLICAS", default_value_t = false)]
+    discover_replicas: bool,
+
+    /// Fail closed if no healthy read replica is available (never fall back to the write primary).
+    #[arg(long, env = "CLOUDSQL_REQUIRE_REPLICA", default_value_t = false)]
+    require_replica: bool,
+
+    /// Database engine (postgres or mysql).
+    #[arg(long, value_enum, env = "CLOUDSQL_ENGINE", default_value_t = EngineArg::Postgres)]
+    engine: EngineArg,
+
+    /// Database username (IAM email or service account; auto-normalized).
     #[arg(short, long, env = "CLOUDSQL_USER")]
     user: Option<String>,
 
@@ -52,13 +77,18 @@ struct Cli {
     #[arg(long, env = "CLOUDSQL_PASSWORD")]
     password: Option<String>,
 
-    /// PostgreSQL database name.
+    /// Database / schema name.
     #[arg(short, long, env = "CLOUDSQL_DB", default_value = "postgres")]
     db: String,
 
     /// Enable automatic Cloud SQL IAM database authentication.
     #[arg(long, env = "CLOUDSQL_IAM", default_value_t = true)]
     iam: bool,
+
+    /// Impersonate a target GCP service account (e.g., agent-ro@proj.iam.gserviceaccount.com)
+    /// without static JSON key files.
+    #[arg(long, env = "CLOUDSQL_IMPERSONATE_SA")]
+    impersonate_service_account: Option<String>,
 
     /// Network IP type (public, private, psc).
     #[arg(long, value_enum, env = "CLOUDSQL_IP_TYPE", default_value_t = IpArg::Public)]
@@ -68,9 +98,13 @@ struct Cli {
     #[arg(long, value_enum, env = "MCP_TRANSPORT", default_value_t = TransportMode::Stdio)]
     transport: TransportMode,
 
-    /// Bind address when using --transport http.
+    /// Bind address when using --transport http (honors Cloud Run PORT via MCP_BIND).
     #[arg(long, env = "MCP_BIND", default_value = "127.0.0.1:8080")]
     bind: SocketAddr,
+
+    /// Require `Authorization: Bearer <token>` on POST /mcp in HTTP transport mode.
+    #[arg(long, env = "MCP_AUTH_TOKEN")]
+    http_auth_token: Option<String>,
 
     /// Disable pre-flight EXPLAIN cost gate (not recommended for production).
     #[arg(long, default_value_t = false)]
@@ -107,7 +141,7 @@ struct Cli {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // Always write logs to stderr so stdout stays pure JSON-RPC in stdio mode!
+    // Always write logs to stderr so stdout stays pure JSON-RPC in stdio mode.
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
         .with_env_filter(
@@ -117,13 +151,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let cli = Cli::parse();
 
-    let dialer = Dialer::builder()
+    let mut dialer_builder = Dialer::builder()
         .with_iam_auth(cli.iam)
         .with_ip_type(cli.ip.into())
         .with_refresh_strategy(RefreshStrategy::Lazy)
-        .with_user_agent_suffix("cloud-sql-mcp")
-        .build()
-        .await?;
+        .with_user_agent_suffix("cloud-sql-mcp");
+
+    if let Some(sa) = &cli.impersonate_service_account {
+        dialer_builder = dialer_builder.with_impersonate_service_account(sa);
+    }
+
+    let dialer = dialer_builder.build().await?;
 
     let toolbox = match cli.instance {
         Some(instance) => {
@@ -149,17 +187,54 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 ..Default::default()
             };
 
-            let mut exec =
-                SafePgExecutor::new(dialer, instance, user, cli.db).with_guard_config(guard_cfg);
-            if let Some(pw) = cli.password {
-                exec = exec.with_password(pw);
+            let replica_router =
+                if !cli.replicas.is_empty() || cli.discover_replicas || cli.require_replica {
+                    let router = ReplicaRouter::new(dialer.clone(), &instance)
+                        .with_replicas(cli.replicas.clone())
+                        .with_require_replica(cli.require_replica);
+                    if cli.discover_replicas {
+                        let _ = router.discover_replicas().await;
+                    }
+                    Some(router)
+                } else {
+                    None
+                };
+
+            match cli.engine {
+                EngineArg::Postgres => {
+                    let mut exec = SafePgExecutor::new(dialer, instance, user, cli.db)
+                        .with_guard_config(guard_cfg);
+                    if let Some(pw) = cli.password {
+                        exec = exec.with_password(pw);
+                    }
+                    if let Some(router) = replica_router {
+                        exec = exec.with_replica_router(router);
+                    }
+                    CloudSqlToolbox::with_executor(exec)
+                }
+                EngineArg::Mysql => {
+                    let mut exec = SafeMySqlExecutor::new(dialer, instance, user, cli.db)
+                        .with_iam_auth(cli.iam)
+                        .with_ip_type(cli.ip.into())
+                        .with_guard_config(guard_cfg);
+                    if let Some(pw) = cli.password {
+                        exec = exec.with_password(pw);
+                    }
+                    if let Some(router) = replica_router {
+                        exec = exec.with_replica_router(router);
+                    }
+                    CloudSqlToolbox::with_mysql_executor(exec)
+                }
             }
-            CloudSqlToolbox::with_executor(exec)
         }
         None => CloudSqlToolbox::dialer_only(dialer),
     };
 
-    let server = McpServer::new(toolbox);
+    let mut server = McpServer::new(toolbox);
+    if let Some(token) = cli.http_auth_token {
+        server = server.with_http_auth_token(token);
+    }
+
     match cli.transport {
         TransportMode::Stdio => server.serve_stdio().await?,
         TransportMode::Http => server.serve_http(cli.bind).await?,

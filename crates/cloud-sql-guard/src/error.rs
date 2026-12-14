@@ -57,4 +57,9 @@ pub enum GuardError {
     /// PostgreSQL query execution error.
     #[error("PostgreSQL execution error: {0}")]
     Postgres(#[from] tokio_postgres::Error),
+
+    /// MySQL / SQLx execution error.
+    #[cfg(feature = "mysql")]
+    #[error("MySQL execution error: {0}")]
+    Mysql(String),
 }
