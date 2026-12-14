@@ -6,6 +6,10 @@
 //! 5. PII redaction & compact columnar token budgeting, and
 //! 6. Progressive schema discovery (`list_tables`, `describe_table`) & `BEGIN…ROLLBACK` dry-runs.
 
+use std::sync::Arc;
+use std::time::Instant;
+
+use chrono::Utc;
 use cloud_sql_connector::{Dialer, IpType, ReplicaRouter};
 use cloud_sql_sqlx::CloudSqlMySqlPool;
 use serde_json::Value;
@@ -18,6 +22,9 @@ use crate::executor::{
     ColumnInfo, DryRunResult, GuardedQueryResult, IndexInfo, TableSchema, TableSummary,
 };
 use crate::explain::{ExplainVerdict, SeqScanFinding};
+use crate::firewall::{
+    validate_firewall_sql, AgentQuotaTracker, AuditDecision, AuditEvent, AuditSink,
+};
 use crate::policy::{GuardConfig, SqlDialectKind};
 use crate::telemetry::append_sqlcommenter;
 
@@ -163,6 +170,8 @@ pub struct SafeMySqlExecutor {
     ip_type: Option<IpType>,
     config: GuardConfig,
     redactor: PiiRedactor,
+    quota_tracker: AgentQuotaTracker,
+    audit_sink: Option<Arc<dyn AuditSink>>,
 }
 
 impl SafeMySqlExecutor {
@@ -188,6 +197,8 @@ impl SafeMySqlExecutor {
             ip_type: None,
             config: cfg,
             redactor: PiiRedactor::new(),
+            quota_tracker: AgentQuotaTracker::new(),
+            audit_sink: None,
         }
     }
 
@@ -220,6 +231,54 @@ impl SafeMySqlExecutor {
         config.dialect = SqlDialectKind::Mysql;
         self.config = config;
         self
+    }
+
+    /// Attach a structured [`AuditSink`] recording every allowed and blocked MySQL query.
+    pub fn with_audit_sink(mut self, sink: Arc<dyn AuditSink>) -> Self {
+        self.audit_sink = Some(sink);
+        self
+    }
+
+    fn agent_id(&self) -> String {
+        self.config
+            .agent_context
+            .as_ref()
+            .map(|c| c.agent.clone())
+            .unwrap_or_else(|| "anonymous".to_string())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_audit(
+        &self,
+        action: &str,
+        decision: AuditDecision,
+        tables: Vec<String>,
+        rows_returned: usize,
+        redacted_columns: Vec<String>,
+        prompt_injection_hits: usize,
+        started: Instant,
+        reason: Option<String>,
+    ) {
+        if let Some(sink) = &self.audit_sink {
+            sink.record(AuditEvent {
+                timestamp: Utc::now(),
+                agent: self.agent_id(),
+                model: self
+                    .config
+                    .agent_context
+                    .as_ref()
+                    .and_then(|c| c.model.clone()),
+                instance: self.instance.clone(),
+                action: action.to_string(),
+                decision,
+                tables,
+                rows_returned,
+                redacted_columns,
+                prompt_injection_hits,
+                duration_ms: started.elapsed().as_millis() as u64,
+                reason,
+            });
+        }
     }
 
     /// Access active [`GuardConfig`].
@@ -282,6 +341,7 @@ impl SafeMySqlExecutor {
     /// Run MySQL `EXPLAIN FORMAT=JSON` on a validated read-only SQL statement.
     pub async fn explain_query(&self, sql: &str) -> Result<ExplainVerdict> {
         validate_readonly_sql(sql, SqlDialectKind::Mysql)?;
+        validate_firewall_sql(sql, SqlDialectKind::Mysql, &self.config.firewall)?;
         let pool = self.open_pool(true).await?;
         let mut conn = pool
             .acquire()
@@ -312,7 +372,61 @@ impl SafeMySqlExecutor {
     /// Execute a strictly validated read-only MySQL query with session read-only lock, EXPLAIN
     /// cost gate, SQLCommenter attribution, PII redaction, and token-budgeted columnar output.
     pub async fn query_readonly(&self, sql: &str) -> Result<GuardedQueryResult> {
-        let classification = validate_readonly_sql(sql, SqlDialectKind::Mysql)?;
+        let started = Instant::now();
+        let agent = self.agent_id();
+
+        let classification = match validate_readonly_sql(sql, SqlDialectKind::Mysql) {
+            Ok(c) => c,
+            Err(err) => {
+                self.emit_audit(
+                    "query_readonly",
+                    AuditDecision::Deny,
+                    Vec::new(),
+                    0,
+                    Vec::new(),
+                    0,
+                    started,
+                    Some(err.to_string()),
+                );
+                return Err(err);
+            }
+        };
+
+        let referenced_tables =
+            match validate_firewall_sql(sql, SqlDialectKind::Mysql, &self.config.firewall) {
+                Ok(t) => t.into_iter().map(|r| r.display_name()).collect::<Vec<_>>(),
+                Err(err) => {
+                    self.emit_audit(
+                        "query_readonly",
+                        AuditDecision::Deny,
+                        Vec::new(),
+                        0,
+                        Vec::new(),
+                        0,
+                        started,
+                        Some(err.to_string()),
+                    );
+                    return Err(err);
+                }
+            };
+
+        if let Err(err) = self
+            .quota_tracker
+            .check_and_record_query(&agent, self.config.firewall.max_queries_per_minute)
+        {
+            self.emit_audit(
+                "query_readonly",
+                AuditDecision::Deny,
+                referenced_tables,
+                0,
+                Vec::new(),
+                0,
+                started,
+                Some(err.to_string()),
+            );
+            return Err(err);
+        }
+
         let pool = self.open_pool(true).await?;
         let mut conn = pool
             .acquire()
@@ -385,6 +499,35 @@ impl SafeMySqlExecutor {
         pool.close().await;
 
         let data = format_columnar_result(columns, raw_rows, &self.config, &self.redactor);
+        if let Err(err) = self.quota_tracker.check_and_record_rows(
+            &agent,
+            data.rows_returned,
+            self.config.firewall.max_rows_per_minute,
+        ) {
+            self.emit_audit(
+                "query_readonly",
+                AuditDecision::Deny,
+                referenced_tables,
+                data.rows_returned,
+                data.redacted_columns.clone(),
+                data.prompt_injection_findings.len(),
+                started,
+                Some(err.to_string()),
+            );
+            return Err(err);
+        }
+
+        self.emit_audit(
+            "query_readonly",
+            AuditDecision::Allow,
+            referenced_tables,
+            data.rows_returned,
+            data.redacted_columns.clone(),
+            data.prompt_injection_findings.len(),
+            started,
+            None,
+        );
+
         Ok(GuardedQueryResult {
             explain: explain_verdict,
             data,
@@ -414,13 +557,25 @@ impl SafeMySqlExecutor {
 
         let tables = rows
             .into_iter()
-            .map(|r| TableSummary {
-                schema: r.try_get::<String, _>(0).unwrap_or_default(),
-                table: r.try_get::<String, _>(1).unwrap_or_default(),
-                estimated_rows: r.try_get::<i64, _>(2).unwrap_or(0),
-                total_size: r
-                    .try_get::<String, _>(3)
-                    .unwrap_or_else(|_| "0 KB".to_string()),
+            .filter_map(|r| {
+                let tbl_schema = r.try_get::<String, _>(0).unwrap_or_default();
+                let tbl_name = r.try_get::<String, _>(1).unwrap_or_default();
+                if self
+                    .config
+                    .firewall
+                    .check_table(Some(&tbl_schema), &tbl_name)
+                    .is_err()
+                {
+                    return None;
+                }
+                Some(TableSummary {
+                    schema: tbl_schema,
+                    table: tbl_name,
+                    estimated_rows: r.try_get::<i64, _>(2).unwrap_or(0),
+                    total_size: r
+                        .try_get::<String, _>(3)
+                        .unwrap_or_else(|_| "0 KB".to_string()),
+                })
             })
             .collect();
 
@@ -430,8 +585,9 @@ impl SafeMySqlExecutor {
 
     /// Progressive MySQL schema discovery: describe columns and indexes for a single table.
     pub async fn describe_table(&self, schema: Option<&str>, table: &str) -> Result<TableSchema> {
-        let pool = self.open_pool(true).await?;
         let s_name = schema.unwrap_or(&self.database);
+        self.config.firewall.check_table(Some(s_name), table)?;
+        let pool = self.open_pool(true).await?;
         let s_esc = s_name.replace('\'', "''");
         let t_esc = table.replace('\'', "''");
 

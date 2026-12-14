@@ -1,14 +1,22 @@
 //! Library core for `cargo-cloud-sql`: URL construction, duration parsing, environment injection,
 //! pre-migration backup safety verification, and testable command execution helpers.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use cloud_sql_connector::{
     format_mysql_iam_user, format_postgres_iam_user, BackupSafetyReport, CheckStatus, DiagOptions,
     DiagnosticsReport, DialOptions, Dialer, InstanceResource, IpType,
 };
+use cloud_sql_guard::{
+    diff_schemas, lint_migration_sql, InsightsConfig, InsightsReport, MigrationLintOptions,
+    MigrationLintReport, SafePgExecutor, SchemaDiffReport, SqlDialectKind,
+};
 use tokio::process::Command;
+
+pub mod sample;
+pub use sample::{pull_sanitized_sample, PullSampleOptions, PullSampleReport};
 
 /// Target database wire protocol for `DATABASE_URL` construction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,9 +56,13 @@ pub enum RunOutcome {
         exit_code: u8,
         /// Optional backup safety report when `--verify-backup` was enabled.
         backup_report: Option<BackupSafetyReport>,
+        /// Optional migration lint report when `--lint` was enabled.
+        lint_report: Option<MigrationLintReport>,
     },
     /// Pre-migration `--verify-backup` blocked the child command from executing (exit code 2).
     BlockedByBackupGuard(BackupSafetyReport),
+    /// Pre-migration `--lint` blocked the child command due to lock-hazard DDL errors (exit code 3).
+    BlockedByMigrationLint(MigrationLintReport),
 }
 
 /// Options for [`execute_guarded_command`].
@@ -76,6 +88,10 @@ pub struct RunCommandOptions {
     pub verify_backup: bool,
     /// Maximum acceptable backup age when `verify_backup == true`.
     pub max_backup_age: Duration,
+    /// Optional SQL file or migrations directory to lint for lock hazards before running `cmd`.
+    pub lint_path: Option<PathBuf>,
+    /// Treat lint warnings as blocking failures when `lint_path` is set.
+    pub lint_fail_on_warning: bool,
     /// Command and arguments to run (`cmd[0]` is program, `cmd[1..]` are args).
     pub cmd: Vec<String>,
 }
@@ -201,6 +217,36 @@ pub async fn execute_guarded_command(
         None
     };
 
+    let lint_report = if let Some(path) = &opts.lint_path {
+        let dialect = match opts.engine {
+            EngineKind::Postgres => SqlDialectKind::Postgres,
+            EngineKind::Mysql => SqlDialectKind::Mysql,
+        };
+        let live_exec = if opts.engine == EngineKind::Postgres {
+            let mut exec =
+                SafePgExecutor::new(dialer.clone(), &opts.instance, &opts.user, &opts.database)
+                    .with_dial_options(
+                        DialOptions::new()
+                            .with_iam_auth(opts.iam_auth)
+                            .with_ip_type(opts.ip_type),
+                    );
+            if let Some(pw) = &opts.password {
+                exec = exec.with_password(pw);
+            }
+            Some(exec)
+        } else {
+            None
+        };
+        let report =
+            execute_lint_path(path, dialect, opts.lint_fail_on_warning, live_exec.as_ref()).await?;
+        if !report.passed {
+            return Ok(RunOutcome::BlockedByMigrationLint(report));
+        }
+        Some(report)
+    } else {
+        None
+    };
+
     let proxy = dialer
         .local_proxy_with_options(
             &opts.instance,
@@ -231,7 +277,79 @@ pub async fn execute_guarded_command(
     Ok(RunOutcome::Completed {
         exit_code: status.code().unwrap_or(1) as u8,
         backup_report,
+        lint_report,
     })
+}
+
+/// Read a single `.sql` file or concatenate all sorted `.sql` files in a directory and lint them
+/// for zero-downtime lock hazards, optionally enriching findings with live Cloud SQL table row
+/// counts when `live_executor` is provided.
+pub async fn execute_lint_path(
+    path: &Path,
+    dialect: SqlDialectKind,
+    fail_on_warning: bool,
+    live_executor: Option<&SafePgExecutor>,
+) -> Result<MigrationLintReport, Box<dyn std::error::Error>> {
+    let sql = read_sql_file_or_dir(path)?;
+    let mut row_counts = HashMap::new();
+    if let Some(exec) = live_executor {
+        if let Ok(tables) = exec.list_tables(None).await {
+            for t in tables {
+                row_counts.insert(t.table.to_ascii_lowercase(), t.estimated_rows);
+                row_counts.insert(
+                    format!("{}.{}", t.schema, t.table).to_ascii_lowercase(),
+                    t.estimated_rows,
+                );
+            }
+        }
+    }
+    let opts = MigrationLintOptions {
+        dialect,
+        fail_on_warning,
+        table_row_counts: row_counts,
+        ..Default::default()
+    };
+    Ok(lint_migration_sql(&sql, &opts)?)
+}
+
+fn read_sql_file_or_dir(path: &Path) -> std::io::Result<String> {
+    if path.is_file() {
+        return std::fs::read_to_string(path);
+    }
+    let mut files: Vec<PathBuf> = std::fs::read_dir(path)?
+        .filter_map(|e| e.ok().map(|entry| entry.path()))
+        .filter(|p| p.is_file() && p.extension().and_then(|s| s.to_str()) == Some("sql"))
+        .collect();
+    files.sort();
+    let mut combined = String::new();
+    for f in files {
+        let content = std::fs::read_to_string(&f)?;
+        combined.push_str(&content);
+        if !combined.ends_with('\n') {
+            combined.push('\n');
+        }
+    }
+    Ok(combined)
+}
+
+/// Compare schemas across two live Cloud SQL instances over mTLS 1.3 (`source` vs. `target`).
+pub async fn execute_schema_diff(
+    source_exec: &SafePgExecutor,
+    target_exec: &SafePgExecutor,
+    schema: Option<&str>,
+) -> Result<SchemaDiffReport, Box<dyn std::error::Error>> {
+    let src = source_exec.snapshot_schema(schema).await?;
+    let tgt = target_exec.snapshot_schema(schema).await?;
+    Ok(diff_schemas(&src, &tgt))
+}
+
+/// Collect PlanetScale-style Query Insights, missing/unused indexes, bloat, and lock contention
+/// from a live Cloud SQL PostgreSQL instance.
+pub async fn execute_insights(
+    exec: &SafePgExecutor,
+    cfg: &InsightsConfig,
+) -> Result<InsightsReport, Box<dyn std::error::Error>> {
+    Ok(exec.collect_insights(cfg).await?)
 }
 
 /// Run structured `doctor` diagnostics using a provided [`Dialer`].

@@ -7,9 +7,19 @@ fn cli_supports_direct_and_cargo_subcommand_invocation() {
     let direct = Command::new(bin).arg("--help").output().unwrap();
     assert!(direct.status.success());
     let stdout = String::from_utf8_lossy(&direct.stdout);
-    assert!(stdout.contains("prepare"));
-    assert!(stdout.contains("doctor"));
-    assert!(stdout.contains("proxy"));
+    for cmd in [
+        "prepare",
+        "run",
+        "doctor",
+        "ls",
+        "proxy",
+        "lint",
+        "diff",
+        "insights",
+        "pull-sample",
+    ] {
+        assert!(stdout.contains(cmd), "missing subcommand '{cmd}' in --help");
+    }
 
     // Cargo passes "cloud-sql" as argv[1] when invoked via `cargo cloud-sql ...`
     let via_cargo = Command::new(bin)
@@ -19,6 +29,45 @@ fn cli_supports_direct_and_cargo_subcommand_invocation() {
     assert!(via_cargo.status.success());
     let run_help = String::from_utf8_lossy(&via_cargo.stdout);
     assert!(run_help.contains("--verify-backup"));
+    assert!(run_help.contains("--lint"));
     assert!(run_help.contains("--readonly-locked"));
     assert!(run_help.contains("--impersonate-service-account"));
+
+    // End-to-end offline binary invocation of `cargo cloud-sql lint`
+    let tmp = std::env::temp_dir().join(format!("csql_cli_smoke_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&tmp);
+    let safe_sql = tmp.join("safe.sql");
+    let unsafe_sql = tmp.join("unsafe.sql");
+    std::fs::write(
+        &safe_sql,
+        "SET lock_timeout = '3s';\nALTER TABLE orders ADD COLUMN note TEXT;\nCREATE INDEX CONCURRENTLY idx_orders_note ON orders (note);\n",
+    )
+    .unwrap();
+    std::fs::write(
+        &unsafe_sql,
+        "CREATE INDEX idx_bad ON orders (status);\nDELETE FROM orders;\n",
+    )
+    .unwrap();
+
+    let safe_out = Command::new(bin)
+        .args(["cloud-sql", "lint", safe_sql.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        safe_out.status.success(),
+        "expected safe migration to exit 0, stderr: {}",
+        String::from_utf8_lossy(&safe_out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&safe_out.stdout).contains("\"passed\": true"));
+
+    let unsafe_out = Command::new(bin)
+        .args(["cloud-sql", "lint", unsafe_sql.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(unsafe_out.status.code(), Some(3));
+    let unsafe_stdout = String::from_utf8_lossy(&unsafe_out.stdout);
+    assert!(unsafe_stdout.contains("CREATE_INDEX_NOT_CONCURRENTLY"));
+    assert!(unsafe_stdout.contains("UNFILTERED_MASS_DELETE"));
+
+    let _ = std::fs::remove_dir_all(&tmp);
 }
