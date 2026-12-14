@@ -64,7 +64,7 @@ Every capability in this workspace directly targets a recurring real-world pain 
 | Capability | Official `cloud-sql-go-connector` | `cloud-sql-proxy` v2 | `googleapis/genai-toolbox` (MCP) | **`cloud-sql-rust-connector`** |
 | :--- | :---: | :---: | :---: | :---: |
 | Native in-process async Rust mTLS 1.3 + IAM | ❌ (Go only) | ❌ (Sidecar) | ❌ (Go server) | ✅ **Pure Rust (`tokio` + `rustls`)** |
-| Zero-copy `tokio-postgres` / `deadpool` | ❌ | ❌ (Loopback) | ❌ | ✅ **`Config::connect_raw`** |
+| Zero-copy `tokio-postgres` / `deadpool` / `bb8` | ❌ | ❌ (Loopback) | ❌ | ✅ **`Config::connect_raw`** |
 | `sqlx` + `SeaORM` + `cargo cloud-sql prepare` | ❌ | ⚠️ Manual setup | ❌ | ✅ **1-command CLI + adapters** |
 | Keyless SA impersonation & DNS TXT DR failover | ✅ | ✅ | ⚠️ Via proxy/ADC | ✅ **Built-in** |
 | Irreversible `cloudsql_session_read_only=locked` | ⚠️ Manual DSN | ⚠️ Manual DSN | ✅ | ✅ **Typed `SessionPolicy`** |
@@ -81,7 +81,7 @@ Every capability in this workspace directly targets a recurring real-world pain 
 | Crate | Purpose | Transport / Surface |
 | :--- | :--- | :--- |
 | **[`cloud-sql-connector`](crates/cloud-sql-connector)** | Core async dialer (`CloudSqlStream`), ADC & **Service Account Impersonation**, **DNS TXT Advanced DR failover**, **`ReplicaRouter`** (`--require-replica`), strict `rustls` mTLS 1.3 verifier (Internal CA CN + CAS trailing-dot SAN), **Background** & **Lazy** refresh, Cloud Run preset, `CSQL_*` diagnostics, and backup/PITR verification. | Direct mTLS 1.3 (port 3307) |
-| **[`cloud-sql-tokio-postgres`](crates/cloud-sql-tokio-postgres)** | Drop-in `connect()`, `connect_readonly_locked()`, `connect_with_config()`, and `deadpool` managed pool (`CloudSqlDeadpoolManager`). | **Zero-copy** (`Config::connect_raw`) |
+| **[`cloud-sql-tokio-postgres`](crates/cloud-sql-tokio-postgres)** | Drop-in `connect()`, `connect_readonly_locked()`, `connect_with_config()`, `deadpool` (`CloudSqlDeadpoolManager`), and `bb8` (`CloudSqlBb8Manager`) managed pools. | **Zero-copy** (`Config::connect_raw`) |
 | **[`cloud-sql-sqlx`](crates/cloud-sql-sqlx)** | `CloudSqlPgPool` & `CloudSqlMySqlPool` (`Deref<Target = sqlx::Pool<_>>`) with `.cloud_run_defaults()`, `.readonly_locked()`, and `.close_on_sigterm()`. | Owned in-process `127.0.0.1:0` bridge |
 | **[`cloud-sql-sea-orm`](crates/cloud-sql-sea-orm)** | `CloudSqlSeaOrmConnection` (`Deref<Target = sea_orm::DatabaseConnection>`) for PostgreSQL & MySQL with Cloud Run & read-only presets. | Wraps `cloud-sql-sqlx` |
 | **[`cloud-sql-guard`](crates/cloud-sql-guard)** | Defense-in-depth agent SQL safety for **PostgreSQL & MySQL**: irreversible `-c cloudsql_session_read_only=locked`, `sqlparser` AST gate, pre-flight `EXPLAIN` cost & full-scan gate, PII redaction, columnar token budgeter, W3C `sqlcommenter` Query Insights attribution, and `BEGIN…ROLLBACK` dry-runs. | `SafePgExecutor` & `SafeMySqlExecutor` |
@@ -199,7 +199,7 @@ cargo cloud-sql doctor -i my-proj:us-central1:prod-pg --iam --json
 
 ## Testing & Verification
 
-Every crate is tested offline against an in-process cryptographic mock Cloud SQL Admin API (signing real 2048-bit RSA SPKI client keys), a real mutual-TLS 1.3 `tokio-rustls` server, and a PostgreSQL v3 wire-protocol responder—zero external GCP credentials or Docker required:
+Every crate is tested offline against an in-process cryptographic mock Cloud SQL Admin API (signing real 2048-bit RSA SPKI client keys), a real mutual-TLS 1.3 `tokio-rustls` server, and a **real in-memory SQLite-backed PostgreSQL v3 wire-protocol server** (plus SeaORM SQLite CRUD/ACID tests, live DNS TXT DR switchover & `ReplicaRouter` failover tests, `bb8` + `deadpool` pool tests, and `cargo-cloud-sql` CLI E2E tests)—zero external GCP credentials or Docker required:
 
 ```bash
 cargo fmt --all -- --check

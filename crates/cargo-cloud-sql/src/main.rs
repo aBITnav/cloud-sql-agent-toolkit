@@ -1,8 +1,12 @@
 use std::process::ExitCode;
 
-use cargo_cloud_sql::{build_child_env, parse_human_duration, ConnectionEnvSpec, EngineKind};
+use cargo_cloud_sql::{
+    build_child_env, execute_doctor, execute_guarded_command, execute_list_instances,
+    format_doctor_human, parse_human_duration, ConnectionEnvSpec, EngineKind, RunCommandOptions,
+    RunOutcome,
+};
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use cloud_sql_connector::{CheckStatus, DiagOptions, DialOptions, Dialer, IpType, RefreshStrategy};
+use cloud_sql_connector::{DialOptions, Dialer, IpType, RefreshStrategy};
 use serde_json::json;
 use tokio::process::Command;
 use tracing_subscriber::EnvFilter;
@@ -306,12 +310,28 @@ async fn run_cli(cli: &Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
             )
             .await?;
 
-            if args.verify_backup {
-                let max_age = parse_human_duration(&args.max_backup_age)?;
-                let report = dialer
-                    .verify_backup_safety(&args.conn.instance, max_age)
-                    .await?;
-                if !report.safe {
+            let max_age = parse_human_duration(&args.max_backup_age)?;
+            let outcome = execute_guarded_command(
+                &dialer,
+                &RunCommandOptions {
+                    instance: args.conn.instance.clone(),
+                    engine: args.conn.engine.into(),
+                    user: args.conn.user.clone(),
+                    password: args.conn.password.clone(),
+                    database: args.conn.db.clone(),
+                    iam_auth: args.conn.iam,
+                    ip_type: args.conn.ip.into(),
+                    readonly_locked: args.readonly_locked,
+                    verify_backup: args.verify_backup,
+                    max_backup_age: max_age,
+                    cmd: args.cmd.clone(),
+                },
+            )
+            .await?;
+            dialer.close().await;
+
+            match outcome {
+                RunOutcome::BlockedByBackupGuard(report) => {
                     if args.json {
                         println!("{}", serde_json::to_string_pretty(&report)?);
                     } else {
@@ -323,76 +343,27 @@ async fn run_cli(cli: &Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                             eprintln!("  - {issue}");
                         }
                     }
-                    dialer.close().await;
-                    return Ok(ExitCode::from(2));
+                    Ok(ExitCode::from(2))
                 }
+                RunOutcome::Completed { exit_code, .. } => Ok(ExitCode::from(exit_code)),
             }
-
-            let proxy = dialer
-                .local_proxy_with_options(
-                    &args.conn.instance,
-                    DialOptions::new()
-                        .with_iam_auth(args.conn.iam)
-                        .with_ip_type(args.conn.ip.into()),
-                )
-                .await?;
-            let port = proxy.port().expect("TCP proxy always has a port");
-
-            let env = build_child_env(&ConnectionEnvSpec {
-                engine: args.conn.engine.into(),
-                port,
-                user: args.conn.user.clone(),
-                password: args.conn.password.clone(),
-                database: args.conn.db.clone(),
-                iam_auth: args.conn.iam,
-                readonly_locked: args.readonly_locked,
-            });
-
-            let program = &args.cmd[0];
-            let mut cmd = Command::new(program);
-            cmd.args(&args.cmd[1..]);
-            cmd.envs(env);
-
-            let status = cmd.status().await?;
-            drop(proxy);
-            dialer.close().await;
-            Ok(ExitCode::from(status.code().unwrap_or(1) as u8))
         }
 
         Commands::Doctor(args) => {
             let dialer = build_dialer(cli, args.iam, args.ip.into(), RefreshStrategy::Lazy).await?;
-            let report = dialer
-                .diagnose(
-                    &args.instance,
-                    &DiagOptions {
-                        iam_auth: Some(args.iam),
-                        ip_types: Some(vec![args.ip.into()]),
-                        check_backup: !args.skip_backup,
-                        ..Default::default()
-                    },
-                )
-                .await;
+            let report = execute_doctor(
+                &dialer,
+                &args.instance,
+                args.iam,
+                args.ip.into(),
+                !args.skip_backup,
+            )
+            .await;
 
             if args.json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {
-                println!("Cloud SQL Doctor Report — {}", report.instance);
-                println!("Overall: {:?}", report.overall);
-                for check in &report.checks {
-                    let badge = match check.status {
-                        CheckStatus::Pass => "[PASS]",
-                        CheckStatus::Warn => "[WARN]",
-                        CheckStatus::Fail => "[FAIL]",
-                        CheckStatus::Skip => "[SKIP]",
-                    };
-                    println!("  {badge} {}: {}", check.title, check.detail);
-                    if let Some(rem) = &check.remediation {
-                        println!("         Fix: {}", rem.summary);
-                        if let Some(cmd) = &rem.command {
-                            println!("         Run: {cmd}");
-                        }
-                    }
-                }
+                print!("{}", format_doctor_human(&report));
             }
 
             dialer.close().await;
@@ -405,7 +376,7 @@ async fn run_cli(cli: &Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
 
         Commands::Ls(args) => {
             let dialer = build_dialer(cli, false, IpType::Public, RefreshStrategy::Lazy).await?;
-            let instances = dialer.list_instances(&args.project).await?;
+            let instances = execute_list_instances(&dialer, &args.project).await?;
             if args.json {
                 println!("{}", serde_json::to_string_pretty(&instances)?);
             } else if instances.is_empty() {
