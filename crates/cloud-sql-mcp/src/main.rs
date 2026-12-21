@@ -4,10 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use clap::{Parser, ValueEnum};
-use cloud_sql_connector::{
-    AlloyDbDialer, Dialer, IpType, RefreshStrategy, ReplicaRouter, SecretManagerClient,
-    SECRET_MANAGER_SCHEME,
-};
+use cloud_sql_guard::secrets::{SecretManagerClient, SECRET_MANAGER_SCHEME};
 use cloud_sql_guard::{
     AgentContext, ApprovalQueue, ApprovalWebhookConfig, AuditSink, FirewallPolicy,
     GcpCloudLoggingAuditSink, GuardConfig, InMemoryAuditSink, JsonlFileAuditSink,
@@ -17,6 +14,7 @@ use cloud_sql_mcp::{
     CloudSqlToolbox, DataApiConfig, JwksDocument, McpServer, OAuthProtectedResourceMetadata,
     OidcJwtVerifier, OidcVerifierConfig,
 };
+use cloudsql_dialer::{AlloyDbDialer, Dialer, IpType, RefreshStrategy, ReplicaRouter};
 use tracing_subscriber::EnvFilter;
 
 #[derive(Debug, Clone, Copy, ValueEnum)]

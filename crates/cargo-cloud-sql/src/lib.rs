@@ -5,25 +5,31 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use cloud_sql_connector::{
-    format_mysql_iam_user, format_postgres_iam_user, BackupSafetyReport, CheckStatus, DiagOptions,
-    DiagnosticsReport, DialOptions, Dialer, InstanceResource, IpType,
-};
 use cloud_sql_guard::{
     diff_schemas, lint_migration_sql, InsightsConfig, InsightsReport, MigrationLintOptions,
     MigrationLintReport, SafePgExecutor, SchemaDiffReport, SqlDialectKind,
 };
+use cloudsql_dialer::{
+    format_mysql_iam_user, format_postgres_iam_user, BackupSafetyReport, CheckStatus, DiagOptions,
+    DiagnosticsReport, DialOptions, Dialer, InstanceResource, IpType,
+};
 use tokio::process::Command;
 
+pub mod branch;
 pub mod emulator;
 pub mod gcp_ops;
 pub mod sample;
 pub mod sandbox;
+pub use branch::{
+    build_branch_instance_name, create_branch, delete_branch, list_branches,
+    prune_expired_branches, sanitize_branch_slug, BranchCreateOptions, BranchInfo,
+    BranchPruneReport, DialerBranchExt, LABEL_BRANCH_NAME, LABEL_BRANCH_PARENT, LABEL_EXPIRES_AT,
+};
 pub use emulator::{CloudSqlEmulator, EmulatorConfig, EmulatorEndpoints};
 pub use gcp_ops::{
-    analyze_iam_roles, audit_iam_chain, check_tf_drift, generate_bq_federated_sql,
-    generate_wif_scaffold, DesiredInstanceSpec, DriftFinding, IamAuditFinding, IamAuditReport,
-    PgRolePrivilege, TfDriftReport, WifScaffoldOptions, WifScaffoldOutput,
+    analyze_iam_roles, audit_iam_chain, check_tf_drift, generate_wif_scaffold, DesiredInstanceSpec,
+    DriftFinding, IamAuditFinding, IamAuditReport, PgRolePrivilege, TfDriftReport,
+    WifScaffoldOptions, WifScaffoldOutput,
 };
 pub use sample::{pull_sanitized_sample, PullSampleOptions, PullSampleReport};
 pub use sandbox::{
@@ -390,7 +396,7 @@ pub async fn execute_doctor(
 pub async fn execute_list_instances(
     dialer: &Dialer,
     project: &str,
-) -> cloud_sql_connector::Result<Vec<InstanceResource>> {
+) -> cloudsql_dialer::Result<Vec<InstanceResource>> {
     dialer.list_instances(project).await
 }
 

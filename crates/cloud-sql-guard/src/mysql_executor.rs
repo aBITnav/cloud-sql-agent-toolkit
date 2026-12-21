@@ -10,8 +10,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use chrono::Utc;
-use cloud_sql_connector::{Dialer, IpType, ReplicaRouter};
-use cloud_sql_sqlx::CloudSqlMySqlPool;
+use cloudsql_dialer::{Dialer, IpType, ReplicaRouter};
+use cloudsql_dialer_sqlx::CloudSqlMySqlPool;
 use serde_json::Value;
 use sqlx::{Column, Executor, Row};
 

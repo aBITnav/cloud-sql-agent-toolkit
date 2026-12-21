@@ -12,7 +12,7 @@ use cloud_sql_adk::{
     GuardConfig, InMemoryAuditSink, IpType, ProposalStatus, RefreshStrategy, SemanticDimension,
     SemanticEntity, SemanticJoin, SemanticLayer, SemanticMetric,
 };
-use cloud_sql_connector::StaticTokenProvider;
+use cloudsql_dialer::StaticTokenProvider;
 use serde_json::{json, Value};
 
 fn demo_semantic_layer() -> SemanticLayer {

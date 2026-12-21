@@ -15,12 +15,12 @@ use std::io::Cursor;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-use cloud_sql_connector::{Dialer, IpType, RefreshStrategy, ServerCaMode, StaticTokenProvider};
 use cloud_sql_guard::{
     diff_schemas, AgentContext, AuditDecision, FirewallPolicy, GuardConfig, InMemoryAuditSink,
     JsonlFileAuditSink, SafePgExecutor,
 };
 use cloud_sql_mcp::{CloudSqlToolbox, DataApiConfig, JsonRpcRequest, McpServer, NamedEndpoint};
+use cloudsql_dialer::{Dialer, IpType, RefreshStrategy, ServerCaMode, StaticTokenProvider};
 use rcgen::{
     BasicConstraints, Certificate, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa,
     KeyPair, KeyUsagePurpose, SubjectPublicKeyInfo,

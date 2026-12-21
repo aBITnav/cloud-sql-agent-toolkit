@@ -79,11 +79,11 @@ pub enum GuardError {
 
     /// Underlying Cloud SQL connector error.
     #[error("Cloud SQL connector error: {0}")]
-    Connector(#[from] cloud_sql_connector::Error),
+    Connector(#[from] cloudsql_dialer::Error),
 
-    /// Underlying `cloud-sql-tokio-postgres` error.
+    /// Underlying `cloudsql-dialer-tokio-postgres` error.
     #[error("PostgreSQL connection error: {0}")]
-    PgConnect(#[from] cloud_sql_tokio_postgres::Error),
+    PgConnect(#[from] cloudsql_dialer_tokio_postgres::Error),
 
     /// PostgreSQL query execution error.
     #[error("PostgreSQL execution error: {0}")]

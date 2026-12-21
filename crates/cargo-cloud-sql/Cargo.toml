@@ -17,7 +17,7 @@ path = "src/main.rs"
 [dependencies]
 chrono.workspace = true
 clap.workspace = true
-cloud-sql-connector.workspace = true
+cloudsql-dialer.workspace = true
 cloud-sql-guard.workspace = true
 rcgen.workspace = true
 rustls.workspace = true

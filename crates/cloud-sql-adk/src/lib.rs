@@ -44,17 +44,17 @@ pub mod memory;
 pub mod toolset;
 pub mod traits;
 
-pub use cloud_sql_connector::{
-    AlloyDbDialer, BackupSafetyReport, BranchCreateOptions, BranchInfo, BranchPruneReport,
-    DiagOptions, DiagnosticsReport, Dialer, IpType, RefreshStrategy, ReplicaRouter,
-    SecretManagerClient,
-};
+pub use cloud_sql_guard::secrets::SecretManagerClient;
 pub use cloud_sql_guard::{
     postgres_agent_memory_ddl, AgentContext, AgentMemoryEntry, ApprovalQueue, AuditDecision,
     AuditEvent, AuditSink, FirewallPolicy, GcpCloudLoggingAuditSink, GuardConfig,
     InMemoryAuditSink, MemorySearchHit, ProposalStatus, ReadWriteRouter, SemanticDimension,
     SemanticEntity, SemanticJoin, SemanticLayer, SemanticMetric, SessionPolicy,
     SqliteAgentMemoryStore, WorkflowCheckpoint, WriteProposal,
+};
+pub use cloudsql_dialer::{
+    AlloyDbDialer, BackupSafetyReport, DiagOptions, DiagnosticsReport, Dialer, IpType,
+    RefreshStrategy, ReplicaRouter,
 };
 pub use memory::CloudSqlAdkMemoryService;
 pub use toolset::{AdkEngine, CloudSqlAdkToolset, CloudSqlAdkToolsetBuilder};

@@ -11,10 +11,46 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::admin_api::InstanceResource;
-use crate::dialer::Dialer;
-use crate::error::Result;
-use crate::instance::InstanceConnectionName;
+use cloudsql_dialer::{Dialer, InstanceConnectionName, InstanceResource, Result};
+
+/// Extension trait adding PITR branching helpers to [`Dialer`] (moved out of the core connector).
+#[allow(async_fn_in_trait)]
+pub trait DialerBranchExt {
+    /// Create an ephemeral PITR Cloud SQL branch clone labeled with a TTL expiration.
+    async fn create_branch(&self, opts: &BranchCreateOptions) -> Result<BranchInfo>;
+    /// List all ephemeral Cloud SQL branches (`csql-branch` labeled instances) in `project`.
+    async fn list_branches(&self, project: &str) -> Result<Vec<BranchInfo>>;
+    /// Delete an ephemeral Cloud SQL branch instance by name.
+    async fn delete_branch(&self, project: &str, instance_name: &str) -> Result<()>;
+    /// Delete all expired ephemeral Cloud SQL branches in `project` (`dry_run = true` previews).
+    async fn prune_expired_branches(
+        &self,
+        project: &str,
+        dry_run: bool,
+    ) -> Result<BranchPruneReport>;
+}
+
+impl DialerBranchExt for Dialer {
+    async fn create_branch(&self, opts: &BranchCreateOptions) -> Result<BranchInfo> {
+        create_branch(self, opts).await
+    }
+
+    async fn list_branches(&self, project: &str) -> Result<Vec<BranchInfo>> {
+        list_branches(self, project).await
+    }
+
+    async fn delete_branch(&self, project: &str, instance_name: &str) -> Result<()> {
+        delete_branch(self, project, instance_name).await
+    }
+
+    async fn prune_expired_branches(
+        &self,
+        project: &str,
+        dry_run: bool,
+    ) -> Result<BranchPruneReport> {
+        prune_expired_branches(self, project, dry_run).await
+    }
+}
 
 /// Label identifying the sanitized branch slug (e.g., `pr-142`).
 pub const LABEL_BRANCH_NAME: &str = "csql-branch";

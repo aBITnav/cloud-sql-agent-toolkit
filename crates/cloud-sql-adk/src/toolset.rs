@@ -8,16 +8,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use cloud_sql_connector::{
-    AlloyDbDialer, Dialer, IpType, RefreshStrategy, ReplicaRouter, SecretManagerClient,
-    SECRET_MANAGER_SCHEME,
-};
+use cloud_sql_guard::secrets::{SecretManagerClient, SECRET_MANAGER_SCHEME};
 use cloud_sql_guard::{
     AgentContext, ApprovalQueue, AuditSink, FirewallPolicy, GcpCloudLoggingAuditSink, GuardConfig,
     ProposalStatus, SafeMySqlExecutor, SafePgExecutor, SemanticLayer, SessionPolicy,
     SqliteAgentMemoryStore, WriteProposal,
 };
 use cloud_sql_mcp::{CloudSqlToolbox, McpContent, McpToolDefinition};
+use cloudsql_dialer::{AlloyDbDialer, Dialer, IpType, RefreshStrategy, ReplicaRouter};
 use serde_json::{json, Value};
 
 use crate::memory::CloudSqlAdkMemoryService;

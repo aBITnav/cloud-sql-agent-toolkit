@@ -12,7 +12,7 @@ categories.workspace = true
 
 [dependencies]
 async-trait.workspace = true
-cloud-sql-connector.workspace = true
+cloudsql-dialer.workspace = true
 cloud-sql-guard.workspace = true
 cloud-sql-mcp.workspace = true
 serde.workspace = true

@@ -7,13 +7,13 @@
 use std::sync::Arc;
 
 use cargo_cloud_sql::{CloudSqlEmulator, EmulatorConfig};
-use cloud_sql_connector::{Dialer, IpType, RefreshStrategy, StaticTokenProvider};
 use cloud_sql_guard::{
     format_gcp_cloud_logging_entry, postgres_agent_memory_ddl, ApprovalQueue, AuditDecision,
     AuditEvent, GuardConfig, InMemoryAuditSink, SafePgExecutor, SemanticDimension, SemanticEntity,
     SemanticJoin, SemanticLayer, SemanticMetric, SqliteAgentMemoryStore,
 };
 use cloud_sql_mcp::{CloudSqlToolbox, JsonRpcRequest, McpServer};
+use cloudsql_dialer::{Dialer, IpType, RefreshStrategy, StaticTokenProvider};
 use serde_json::{json, Value};
 use tokio::net::TcpListener;
 

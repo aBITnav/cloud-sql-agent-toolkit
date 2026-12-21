@@ -1,5 +1,5 @@
 //! End-to-end integration tests for Rank 4 (IAM Chain Audit, Terraform/IaC Drift Detection,
-//! WIF Scaffolding, BigQuery Federated Query) and Rank 5 (Per-Agent Scratch Sandboxes seeded
+//! WIF Scaffolding) and Rank 5 (Per-Agent Scratch Sandboxes seeded
 //! with PII-scrubbed rows from Cloud SQL).
 
 use std::collections::BTreeMap;
@@ -8,12 +8,11 @@ use std::time::Duration;
 
 use cargo_cloud_sql::{
     analyze_iam_roles, audit_iam_chain, check_tf_drift, create_agent_sandbox,
-    generate_bq_federated_sql, generate_wif_scaffold, list_agent_sandboxes,
-    prune_expired_sandboxes, CloudSqlEmulator, DesiredInstanceSpec, EmulatorConfig,
-    PgRolePrivilege, WifScaffoldOptions,
+    generate_wif_scaffold, list_agent_sandboxes, prune_expired_sandboxes, CloudSqlEmulator,
+    DesiredInstanceSpec, EmulatorConfig, PgRolePrivilege, WifScaffoldOptions,
 };
-use cloud_sql_connector::{Dialer, IpType, RefreshStrategy, StaticTokenProvider};
 use cloud_sql_guard::SafePgExecutor;
+use cloudsql_dialer::{Dialer, IpType, RefreshStrategy, StaticTokenProvider};
 
 #[tokio::test]
 async fn gcp_ops_drift_iam_audit_and_seeded_agent_sandboxes_e2e() {
@@ -115,7 +114,7 @@ async fn gcp_ops_drift_iam_audit_and_seeded_agent_sandboxes_e2e() {
         .any(|f| f.category == "managed_connection_pooling"));
     assert!(drift_report.findings.iter().any(|f| f.category == "tier"));
 
-    // 3. WIF scaffolder & BigQuery federated SQL helper
+    // 3. WIF scaffolder
     let wif = generate_wif_scaffold(&WifScaffoldOptions {
         project: "ops-proj".into(),
         project_number: "123456789012".into(),
@@ -132,14 +131,6 @@ async fn gcp_ops_drift_iam_audit_and_seeded_agent_sandboxes_e2e() {
     assert!(wif
         .github_actions_yaml
         .contains("cargo cloud-sql run -i ops-proj:us-central1:prod-pg"));
-
-    let bq = generate_bq_federated_sql(
-        "ops-proj.us.prod-pg-conn",
-        "SELECT id, email FROM customers",
-        Some(50),
-    );
-    assert!(bq.contains("EXTERNAL_QUERY("));
-    assert!(bq.contains("LIMIT 50;"));
 
     // 4. Per-Agent Scratch Sandboxes seeded from live Cloud SQL Emulator with PII & injection scrubbing
     let root = std::env::temp_dir().join(format!("csql_sandbox_e2e_{}", std::process::id()));

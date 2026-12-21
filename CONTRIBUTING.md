@@ -1,6 +1,6 @@
-# Contributing to `cloud-sql-rust-connector`
+# Contributing to `cloud-sql-agent-toolkit`
 
-Contributions are welcome across all 7 workspace crates!
+Contributions are welcome across the 4 Rust crates and the Python ADK package.
 
 ## Clean-Room Policy
 
@@ -8,29 +8,22 @@ This is an independent open-source project built strictly against publicly docum
 
 ## Local Development
 
-All unit, doc, and end-to-end cryptographic mTLS 1.3 tests run **100% locally** without Docker or live GCP credentials:
+The core dialer dependency is pulled from [`aBITnav/cloud-sql-rust-connector`](https://github.com/aBITnav/cloud-sql-rust-connector). All unit, doc, and mock mTLS tests run locally without Docker or live GCP credentials:
 
 ```bash
-# Format, lint, document, and test the entire workspace
+# Rust checks
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 cargo test --workspace
-```
 
-### Live GCP Smoke Test (Optional)
-
-To verify against a real Cloud SQL instance using Application Default Credentials:
-
-```bash
-CLOUDSQL_LIVE_INSTANCE="my-proj:us-central1:my-inst" \
-CLOUDSQL_LIVE_IAM=true \
-cargo test -p cloud-sql-connector --test live_gcp -- --ignored --nocapture
+# Python ADK tests
+python3 -m unittest discover -s python/cloud_sql_adk/tests -v
 ```
 
 ## Pull Request Checklist
 
-- All new public items have rustdoc comments (`RUSTDOCFLAGS="-D warnings"` must pass).
+- All new public Rust items have rustdoc comments (`RUSTDOCFLAGS="-D warnings"` must pass).
 - `cargo clippy --workspace --all-targets -- -D warnings` passes cleanly.
-- New features include offline unit/integration tests covering both happy and failure/security paths.
+- New features include offline unit/integration tests covering happy and failure paths.
 - Keep commits focused and use Conventional Commits (`feat:`, `fix:`, `docs:`, `ci:`, `refactor:`).

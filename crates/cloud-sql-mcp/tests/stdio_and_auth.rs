@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
-use cloud_sql_connector::{Dialer, RefreshStrategy, StaticTokenProvider};
 use cloud_sql_mcp::{CloudSqlToolbox, McpServer, MCP_PROTOCOL_VERSION};
+use cloudsql_dialer::{Dialer, RefreshStrategy, StaticTokenProvider};
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};

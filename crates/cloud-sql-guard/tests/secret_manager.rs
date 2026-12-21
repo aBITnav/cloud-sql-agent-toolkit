@@ -3,7 +3,8 @@
 use std::sync::Arc;
 
 use base64::Engine;
-use cloud_sql_connector::{SecretManagerClient, SecretVersionRef, StaticTokenProvider};
+use cloud_sql_guard::secrets::{SecretManagerClient, SecretVersionRef};
+use cloudsql_dialer::StaticTokenProvider;
 use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;

@@ -9,7 +9,6 @@ use std::sync::{Arc, Mutex};
 
 use cargo_cloud_sql::{CloudSqlEmulator, EmulatorConfig};
 use chrono::Utc;
-use cloud_sql_connector::{Dialer, IpType, RefreshStrategy, StaticTokenProvider};
 use cloud_sql_guard::{
     compute_webhook_signature_hex, ApprovalQueue, ApprovalWebhookConfig, GuardConfig,
     InMemoryAuditSink, SafePgExecutor,
@@ -17,6 +16,7 @@ use cloud_sql_guard::{
 use cloud_sql_mcp::{
     sign_hs256_jwt, CloudSqlToolbox, JwksDocument, McpServer, OidcJwtVerifier, OidcVerifierConfig,
 };
+use cloudsql_dialer::{Dialer, IpType, RefreshStrategy, StaticTokenProvider};
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;

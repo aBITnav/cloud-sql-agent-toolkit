@@ -10,8 +10,8 @@ env:
   RUSTDOCFLAGS: "-D warnings"
 
 jobs:
-  check:
-    name: Format, Clippy, Test & Docs
+  rust:
+    name: Rust Format, Clippy, Test & Docs
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -29,15 +29,22 @@ jobs:
       - name: Run Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
 
-      - name: Run unit, doc, and end-to-end mock mTLS tests
+      - name: Run workspace tests
         run: cargo test --workspace
-
-      - name: Check feature matrix (no-default-features)
-        run: |
-          cargo check -p cloud-sql-connector --no-default-features
-          cargo check -p cloud-sql-tokio-postgres --no-default-features
-          cargo check -p cloud-sql-sqlx --no-default-features --features postgres
-          cargo check -p cloud-sql-sqlx --no-default-features --features mysql
 
       - name: Build documentation
         run: cargo doc --workspace --no-deps
+
+  python:
+    name: Python ADK Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Run unit tests
+        run: python3 -m unittest discover -s python/cloud_sql_adk/tests -v

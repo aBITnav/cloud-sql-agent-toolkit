@@ -3,8 +3,8 @@ use std::io::Cursor;
 use std::sync::{Arc, Mutex};
 
 use chrono::{Duration as ChronoDuration, Utc};
-use cloud_sql_connector::{Dialer, IpType, RefreshStrategy, ServerCaMode, StaticTokenProvider};
 use cloud_sql_guard::{AgentContext, GuardConfig, GuardError, SafePgExecutor};
+use cloudsql_dialer::{Dialer, IpType, RefreshStrategy, ServerCaMode, StaticTokenProvider};
 use rcgen::{
     BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, KeyPair,
     KeyUsagePurpose, SubjectPublicKeyInfo,

@@ -33,6 +33,7 @@ pub mod mysql_executor;
 pub mod policy;
 pub mod rw_router;
 pub mod schema_diff;
+pub mod secrets;
 pub mod semantic;
 pub mod telemetry;
 

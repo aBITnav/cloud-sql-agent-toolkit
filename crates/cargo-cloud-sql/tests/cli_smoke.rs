@@ -22,7 +22,6 @@ fn cli_supports_direct_and_cargo_subcommand_invocation() {
         "wif-init",
         "iam-audit",
         "tf-drift",
-        "bq-query",
         "sandbox",
         "explain-diff",
     ] {
@@ -99,25 +98,6 @@ fn cli_supports_direct_and_cargo_subcommand_invocation() {
     assert!(wif_out.status.success());
     let wif_stdout = String::from_utf8_lossy(&wif_out.stdout);
     assert!(wif_stdout.contains("assertion.repository_id == '987654321'"));
-
-    // Offline binary invocation of `cargo cloud-sql bq-query`
-    let bq_out = Command::new(bin)
-        .args([
-            "cloud-sql",
-            "bq-query",
-            "--connection",
-            "demo-proj.us.prod-pg",
-            "--sql",
-            "SELECT count(*) FROM orders",
-            "--limit",
-            "10",
-        ])
-        .output()
-        .unwrap();
-    assert!(bq_out.status.success());
-    let bq_stdout = String::from_utf8_lossy(&bq_out.stdout);
-    assert!(bq_stdout.contains("EXTERNAL_QUERY("));
-    assert!(bq_stdout.contains("LIMIT 10;"));
 
     // Offline binary invocation of `cargo cloud-sql sandbox create / ls / prune`
     let sb_dir = tmp.join("sandboxes");

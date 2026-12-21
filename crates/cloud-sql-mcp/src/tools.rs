@@ -7,13 +7,13 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use cloud_sql_connector::{DiagOptions, Dialer};
 use cloud_sql_guard::{
     classify_sql, compile_metric_query, dispatch_approval_webhook, lint_migration_sql,
     ApprovalQueue, GuardError, GuardedQueryResult, InsightsConfig, MetricQueryRequest,
     MigrationLintOptions, ProposalStatus, ProposeWriteInput, PutMemoryInput, SafeMySqlExecutor,
     SafePgExecutor, SemanticLayer, SqlDialectKind, SqliteAgentMemoryStore, WriteProposal,
 };
+use cloudsql_dialer::{DiagOptions, Dialer};
 use serde_json::{json, Value};
 
 use crate::protocol::{
@@ -1163,7 +1163,7 @@ impl CloudSqlToolbox {
                     "1. Call `describe_table` on '{table}' to inspect exact column types and indexes.\n\
                      2. Draft a parameterized PostgreSQL query that satisfies: {goal}.\n\
                      3. Validate the query plan via `explain_query` (ensuring index usage).\n\
-                     4. Output a complete Rust `sqlx::query!` example compatible with `cloud-sql-sqlx` and `cargo cloud-sql prepare`."
+                     4. Output a complete Rust `sqlx::query!` example compatible with `cloudsql-dialer-sqlx` and `cargo cloud-sql prepare`."
                 );
                 Ok((
                     format!("Generate verified Rust sqlx query for {table}"),
@@ -1517,7 +1517,7 @@ fn guard_err_to_mcp(err: GuardError) -> McpCallResult {
             "retry_after_secs": retry_after_secs,
         })),
         GuardError::Connector(conn_err) => McpCallResult::json_err(&conn_err.to_structured()),
-        GuardError::PgConnect(cloud_sql_tokio_postgres::Error::Connector(conn_err)) => {
+        GuardError::PgConnect(cloudsql_dialer_tokio_postgres::Error::Connector(conn_err)) => {
             McpCallResult::json_err(&conn_err.to_structured())
         }
         other => McpCallResult::json_err(&json!({

@@ -1,10 +1,6 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/cloud-sql-connector",
-    "crates/cloud-sql-tokio-postgres",
-    "crates/cloud-sql-sqlx",
-    "crates/cloud-sql-sea-orm",
     "crates/cloud-sql-guard",
     "crates/cloud-sql-mcp",
     "crates/cloud-sql-adk",
@@ -12,13 +8,13 @@ members = [
 ]
 
 [workspace.package]
-version = "0.3.0"
+version = "0.1.0"
 edition = "2021"
 rust-version = "1.80"
 license = "MIT"
-repository = "https://github.com/aBITnav/cloud-sql-rust-connector"
-keywords = ["google-cloud", "cloud-sql", "postgres", "mcp", "mtls"]
-categories = ["database", "network-programming", "asynchronous"]
+repository = "https://github.com/aBITnav/cloud-sql-agent-toolkit"
+keywords = ["google-cloud", "cloud-sql", "mcp", "ai-agents", "postgres"]
+categories = ["database", "command-line-utilities", "asynchronous"]
 
 [workspace.dependencies]
 async-trait = "0.1"
@@ -26,14 +22,12 @@ base64 = "0.22"
 bb8 = "0.9"
 chrono = { version = "0.4", default-features = false, features = ["clock", "serde", "std"] }
 clap = { version = "4", features = ["derive", "env"] }
-cloud-sql-connector = { version = "0.3.0", path = "crates/cloud-sql-connector" }
-cloud-sql-guard = { version = "0.3.0", path = "crates/cloud-sql-guard" }
-cloud-sql-mcp = { version = "0.3.0", path = "crates/cloud-sql-mcp" }
-cloud-sql-sqlx = { version = "0.3.0", path = "crates/cloud-sql-sqlx", default-features = false }
-cloud-sql-tokio-postgres = { version = "0.3.0", path = "crates/cloud-sql-tokio-postgres" }
-deadpool = "0.12"
-gcp_auth = "0.12"
-hickory-resolver = "0.25"
+# Core connector lives in https://github.com/aBITnav/cloud-sql-rust-connector (pinned until published).
+cloudsql-dialer = { git = "https://github.com/aBITnav/cloud-sql-rust-connector", rev = "06a6a111d41e93916dd16ae8130f48544924d593", features = ["gcp-adc", "dns-resolution", "alloydb", "replica-router", "admin-ops"] }
+cloudsql-dialer-sqlx = { git = "https://github.com/aBITnav/cloud-sql-rust-connector", rev = "06a6a111d41e93916dd16ae8130f48544924d593", default-features = false }
+cloudsql-dialer-tokio-postgres = { git = "https://github.com/aBITnav/cloud-sql-rust-connector", rev = "06a6a111d41e93916dd16ae8130f48544924d593" }
+cloud-sql-guard = { version = "0.1.0", path = "crates/cloud-sql-guard" }
+cloud-sql-mcp = { version = "0.1.0", path = "crates/cloud-sql-mcp" }
 hmac = "0.12"
 rand = "0.8"
 rcgen = { version = "0.13", features = ["x509-parser"] }
@@ -43,12 +37,9 @@ rsa = { version = "0.9", features = ["pem"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-pemfile = "2"
 rustls-pki-types = "1"
-rustls-webpki = { version = "0.102", default-features = false, features = ["ring", "std"] }
-sea-orm = { version = "1.1", default-features = false, features = ["runtime-tokio-rustls"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = { version = "0.10", features = ["oid"] }
-socket2 = "0.5"
 sqlparser = "0.55"
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio"] }
 thiserror = "2"
@@ -57,4 +48,3 @@ tokio-postgres = "0.7"
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
-x509-parser = "0.16"

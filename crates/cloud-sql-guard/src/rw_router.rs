@@ -14,7 +14,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use cloud_sql_connector::ReplicaRouter;
+use cloudsql_dialer::ReplicaRouter;
 use serde::{Deserialize, Serialize};
 
 use crate::ast::{classify_sql, SqlClassification};
@@ -217,7 +217,7 @@ impl ReadWriteRouter {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cloud_sql_connector::{Dialer, RefreshStrategy, StaticTokenProvider};
+    use cloudsql_dialer::{Dialer, RefreshStrategy, StaticTokenProvider};
 
     #[tokio::test]
     async fn splits_reads_writes_enforces_stickiness_and_sidelines_lagging_replica() {

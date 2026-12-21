@@ -2,9 +2,9 @@ use std::io::Cursor;
 use std::sync::Arc;
 
 use chrono::{Duration as ChronoDuration, Utc};
-use cloud_sql_connector::{Dialer, IpType, RefreshStrategy, ServerCaMode, StaticTokenProvider};
 use cloud_sql_guard::{AgentContext, GuardConfig, SafePgExecutor};
 use cloud_sql_mcp::{CloudSqlToolbox, JsonRpcRequest, McpServer, MCP_PROTOCOL_VERSION};
+use cloudsql_dialer::{Dialer, IpType, RefreshStrategy, ServerCaMode, StaticTokenProvider};
 use rcgen::{
     BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, KeyPair,
     KeyUsagePurpose, SubjectPublicKeyInfo,

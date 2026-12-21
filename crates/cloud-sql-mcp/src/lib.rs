@@ -1,7 +1,7 @@
 //! Native zero-sidecar Rust MCP (Model Context Protocol) server and embeddable agent tool
 //! registry for Google Cloud SQL.
 //!
-//! Combines [`cloud_sql_connector`] (mTLS 1.3 + automatic IAM auth) with [`cloud_sql_guard`]
+//! Combines [`cloudsql_dialer`] (mTLS 1.3 + automatic IAM auth) with [`cloud_sql_guard`]
 //! (engine-locked `cloudsql_session_read_only=locked`, `sqlparser` AST gate, `EXPLAIN` cost gate,
 //! PII redaction, token-budgeted columnar JSON, and W3C `sqlcommenter` Query Insights tags).
 

@@ -12,15 +12,16 @@ categories.workspace = true
 
 [features]
 default = ["mysql", "sqlite-memory"]
-mysql = ["dep:cloud-sql-sqlx", "dep:sqlx", "sqlx/mysql"]
+mysql = ["dep:cloudsql-dialer-sqlx", "dep:sqlx", "sqlx/mysql"]
 sqlite-memory = ["dep:sqlx", "sqlx/sqlite"]
 
 [dependencies]
+base64.workspace = true
 bb8.workspace = true
 chrono.workspace = true
-cloud-sql-connector.workspace = true
-cloud-sql-sqlx = { workspace = true, optional = true, default-features = false, features = ["mysql"] }
-cloud-sql-tokio-postgres.workspace = true
+cloudsql-dialer.workspace = true
+cloudsql-dialer-sqlx = { workspace = true, optional = true, default-features = false, features = ["mysql"] }
+cloudsql-dialer-tokio-postgres.workspace = true
 hmac.workspace = true
 regex.workspace = true
 reqwest.workspace = true

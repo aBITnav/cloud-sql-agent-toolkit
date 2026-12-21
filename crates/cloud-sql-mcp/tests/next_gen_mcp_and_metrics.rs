@@ -7,12 +7,12 @@
 
 use std::sync::Arc;
 
-use cloud_sql_connector::{Dialer, RefreshStrategy, StaticTokenProvider};
 use cloud_sql_guard::{
     analyze_insights, attach_vector_index_advice, format_columnar_result, ActivitySummary,
     GuardConfig, InsightsConfig, PiiRedactor, VectorColumnStat,
 };
 use cloud_sql_mcp::{CloudSqlToolbox, JsonRpcRequest, McpServer, OAuthProtectedResourceMetadata};
+use cloudsql_dialer::{Dialer, RefreshStrategy, StaticTokenProvider};
 use serde_json::{json, Value};
 use tokio::net::TcpListener;
 

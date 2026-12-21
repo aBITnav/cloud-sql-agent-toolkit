@@ -14,7 +14,7 @@ use cargo_cloud_sql::{
     EngineKind, RunCommandOptions, RunOutcome,
 };
 use chrono::{Duration as ChronoDuration, Utc};
-use cloud_sql_connector::{
+use cloudsql_dialer::{
     CheckStatus, Dialer, IpType, RefreshStrategy, ServerCaMode, StaticTokenProvider,
 };
 use rcgen::{

@@ -12,10 +12,10 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use chrono::Utc;
-use cloud_sql_connector::{
+use cloudsql_dialer::{
     format_postgres_iam_user, AlloyDbDialer, DialOptions, Dialer, ReplicaRouter,
 };
-use cloud_sql_tokio_postgres::connect_with_config;
+use cloudsql_dialer_tokio_postgres::connect_with_config;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio_postgres::{Client, Config, NoTls, SimpleQueryMessage};

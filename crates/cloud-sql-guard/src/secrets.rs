@@ -11,8 +11,8 @@ use std::time::Duration;
 use base64::Engine;
 use serde::Deserialize;
 
-use crate::auth::{TokenProvider, CLOUD_PLATFORM_SCOPE};
-use crate::error::{Error, Result};
+use cloudsql_dialer::{Error, Result};
+use cloudsql_dialer::{TokenProvider, CLOUD_PLATFORM_SCOPE};
 
 /// Default public Google Cloud Secret Manager REST API base URL.
 pub const DEFAULT_SECRET_MANAGER_BASE_URL: &str = "https://secretmanager.googleapis.com";

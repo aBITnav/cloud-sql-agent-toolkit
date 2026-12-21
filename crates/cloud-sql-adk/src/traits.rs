@@ -14,7 +14,7 @@ use thiserror::Error;
 pub enum AdkError {
     /// Underlying Cloud SQL connector or Secret Manager failure.
     #[error("cloud sql connector error: {0}")]
-    Connector(#[from] cloud_sql_connector::Error),
+    Connector(#[from] cloudsql_dialer::Error),
 
     /// Guardrail, firewall, semantic layer, approval, or memory error.
     #[error("cloud sql guard error: {0}")]

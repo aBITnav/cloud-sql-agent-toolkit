@@ -4,7 +4,7 @@ Native in-process **Google ADK (Agent Development Kit)** Toolset, HITL Write App
 
 ## Why Import `cloud-sql-adk` Directly?
 
-- **Zero CLI / Zero Sidecar:** Embeds `cloud-sql-connector` (mTLS 1.3 + IAM + Secret Manager `sm://`), `cloud-sql-guard` (AI Firewall, engine-locked read-only, HITL SHA-256 approvals, Semantic Layer, PII/injection-scrubbed memory), and `cloud-sql-mcp` tools directly in your Rust binary.
+- **Zero CLI / Zero Sidecar:** Embeds `cloudsql-dialer` (mTLS 1.3 + IAM + Secret Manager `sm://`), `cloud-sql-guard` (AI Firewall, engine-locked read-only, HITL SHA-256 approvals, Semantic Layer, PII/injection-scrubbed memory), and `cloud-sql-mcp` tools directly in your Rust binary.
 - **ADK Trait Parity (`adk-core`):** Implements `AdkTool`, `AdkToolset`, `ReadonlyContext`, and `ToolContext` with dynamic per-session tool filtering (`read_only_only`, `allowed_tools`, `state["allow_write_proposals"]`), tool prefixing, and automatic `ToolContext` tenant/agent/user isolation on memory calls.
 - **Model-Ready Declarations:** Export active tools straight to Gemini API (`gemini_function_declarations`) or OpenAI/LiteLLM (`openai_tool_definitions`), or invoke directly via `toolset.call_by_name(ctx, ...)`.
 - **In-Process HITL Approvals & Memory:** Call `approve_proposal`, `reject_proposal`, `execute_approved_proposal`, and `CloudSqlAdkMemoryService` directly from your Rust agent host without exposing an HTTP server.

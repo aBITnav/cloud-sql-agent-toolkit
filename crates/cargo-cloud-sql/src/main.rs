@@ -4,17 +4,17 @@ use std::process::ExitCode;
 use cargo_cloud_sql::{
     audit_iam_chain, build_child_env, check_tf_drift, create_agent_sandbox, execute_doctor,
     execute_guarded_command, execute_insights, execute_lint_path, execute_list_instances,
-    execute_schema_diff, format_doctor_human, generate_bq_federated_sql, generate_wif_scaffold,
-    list_agent_sandboxes, parse_human_duration, prune_expired_sandboxes, pull_sanitized_sample,
-    CloudSqlEmulator, ConnectionEnvSpec, DesiredInstanceSpec, EmulatorConfig, EngineKind,
-    PullSampleOptions, RunCommandOptions, RunOutcome, WifScaffoldOptions,
+    execute_schema_diff, format_doctor_human, generate_wif_scaffold, list_agent_sandboxes,
+    parse_human_duration, prune_expired_sandboxes, pull_sanitized_sample, BranchCreateOptions,
+    CloudSqlEmulator, ConnectionEnvSpec, DesiredInstanceSpec, DialerBranchExt, EmulatorConfig,
+    EngineKind, PullSampleOptions, RunCommandOptions, RunOutcome, WifScaffoldOptions,
 };
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use cloud_sql_connector::{BranchCreateOptions, DialOptions, Dialer, IpType, RefreshStrategy};
 use cloud_sql_guard::{
     format_insights_human, format_lint_report_human, format_plan_diff_human,
     format_schema_diff_human, InsightsConfig, SafePgExecutor, SqlDialectKind,
 };
+use cloudsql_dialer::{DialOptions, Dialer, IpType, RefreshStrategy};
 use serde_json::json;
 use tokio::process::Command;
 use tracing_subscriber::EnvFilter;
@@ -123,10 +123,6 @@ enum Commands {
     /// Detect live Cloud SQL flag, backup/PITR, tier, and Managed Connection Pooling drift
     /// against a declarative Terraform / IaC JSON specification.
     TfDrift(TfDriftArgs),
-
-    /// Generate a BigQuery Federated EXTERNAL_QUERY statement for analyzing Cloud SQL operational
-    /// tables or agent_checkpoints directly from BigQuery.
-    BqQuery(BqQueryArgs),
 
     /// Manage isolated per-agent TTL-expiring SQLite scratch sandboxes (create, ls, prune),
     /// optionally pre-seeded with PII-scrubbed rows from Cloud SQL.
@@ -555,21 +551,6 @@ struct TfDriftArgs {
 }
 
 #[derive(Debug, Args)]
-struct BqQueryArgs {
-    /// BigQuery external connection ID (e.g., `my-proj.us.prod-pg-conn`).
-    #[arg(short, long)]
-    connection: String,
-
-    /// Inner PostgreSQL/MySQL SELECT SQL query to push down to Cloud SQL.
-    #[arg(short, long)]
-    sql: String,
-
-    /// Optional outer BigQuery LIMIT clause.
-    #[arg(short, long)]
-    limit: Option<usize>,
-}
-
-#[derive(Debug, Args)]
 struct SandboxArgs {
     #[command(subcommand)]
     action: SandboxAction,
@@ -676,7 +657,7 @@ async fn build_dialer(
     iam: bool,
     ip: IpType,
     strategy: RefreshStrategy,
-) -> cloud_sql_connector::Result<Dialer> {
+) -> cloudsql_dialer::Result<Dialer> {
     let mut builder = Dialer::builder()
         .with_iam_auth(iam)
         .with_ip_type(ip)
@@ -1323,12 +1304,6 @@ async fn run_cli(cli: &Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
             } else {
                 Ok(ExitCode::SUCCESS)
             }
-        }
-
-        Commands::BqQuery(args) => {
-            let sql = generate_bq_federated_sql(&args.connection, &args.sql, args.limit);
-            println!("{sql}");
-            Ok(ExitCode::SUCCESS)
         }
 
         Commands::Sandbox(args) => {

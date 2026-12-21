@@ -4,12 +4,11 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use cargo_cloud_sql::{CloudSqlEmulator, EmulatorConfig};
-use cloud_sql_connector::{
-    BranchCreateOptions, CheckStatus, DiagOptions, Dialer, IpType, RefreshStrategy,
-    StaticTokenProvider,
-};
+use cargo_cloud_sql::{BranchCreateOptions, CloudSqlEmulator, DialerBranchExt, EmulatorConfig};
 use cloud_sql_guard::{GuardConfig, SafePgExecutor};
+use cloudsql_dialer::{
+    CheckStatus, DiagOptions, Dialer, IpType, RefreshStrategy, StaticTokenProvider,
+};
 use serde_json::json;
 
 #[tokio::test]

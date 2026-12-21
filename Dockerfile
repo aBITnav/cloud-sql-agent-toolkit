@@ -17,10 +17,6 @@ WORKDIR /src
 
 # Copy workspace manifests and source
 COPY Cargo.toml ./
-COPY crates/cloud-sql-connector/Cargo.toml crates/cloud-sql-connector/Cargo.toml
-COPY crates/cloud-sql-tokio-postgres/Cargo.toml crates/cloud-sql-tokio-postgres/Cargo.toml
-COPY crates/cloud-sql-sqlx/Cargo.toml crates/cloud-sql-sqlx/Cargo.toml
-COPY crates/cloud-sql-sea-orm/Cargo.toml crates/cloud-sql-sea-orm/Cargo.toml
 COPY crates/cloud-sql-guard/Cargo.toml crates/cloud-sql-guard/Cargo.toml
 COPY crates/cloud-sql-mcp/Cargo.toml crates/cloud-sql-mcp/Cargo.toml
 COPY crates/cloud-sql-adk/Cargo.toml crates/cloud-sql-adk/Cargo.toml

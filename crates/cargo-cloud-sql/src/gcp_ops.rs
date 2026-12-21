@@ -8,15 +8,12 @@
 //! - **Terraform / IaC Flag Drift Detector (`check_tf_drift`):** Compares live Cloud SQL Admin
 //!   API database flags, backup/PITR config, and Managed Connection Pooling settings against a
 //!   desired declarative spec before `terraform apply` fails.
-//! - **BigQuery Federated Query Generator (`generate_bq_federated_sql`):** Produces ready-to-run
-//!   `EXTERNAL_QUERY` SQL for analyzing Cloud SQL operational tables or `agent_checkpoints` from
-//!   BigQuery.
 
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use cloud_sql_connector::{Dialer, InstanceResource};
 use cloud_sql_guard::SafePgExecutor;
+use cloudsql_dialer::{Dialer, InstanceResource};
 use serde::{Deserialize, Serialize};
 
 /// Input options for [`generate_wif_scaffold`].
@@ -478,27 +475,10 @@ pub fn check_tf_drift(resource: &InstanceResource, desired: &DesiredInstanceSpec
     }
 }
 
-/// Generate a BigQuery Federated `EXTERNAL_QUERY` statement targeting a Cloud SQL connection.
-pub fn generate_bq_federated_sql(
-    bq_connection_id: &str,
-    inner_sql: &str,
-    limit: Option<usize>,
-) -> String {
-    let escaped_inner = inner_sql.trim().replace('\"', "\\\"").replace('\n', " ");
-    let mut query = format!(
-        "SELECT *\nFROM EXTERNAL_QUERY(\n  '{bq_connection_id}',\n  \"{escaped_inner}\"\n)"
-    );
-    if let Some(n) = limit {
-        query.push_str(&format!("\nLIMIT {n}"));
-    }
-    query.push(';');
-    query
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cloud_sql_connector::{BackupConfiguration, ConnectionPoolConfig, DatabaseFlag};
+    use cloudsql_dialer::{BackupConfiguration, ConnectionPoolConfig, DatabaseFlag};
 
     #[test]
     fn generates_hijack_proof_wif_scaffold_and_detects_iam_and_tf_drift() {
@@ -544,7 +524,7 @@ mod tests {
             state: Some("RUNNABLE".into()),
             ip_addresses: vec![],
             replica_names: vec![],
-            settings: Some(cloud_sql_connector::admin_api::InstanceSettings {
+            settings: Some(cloudsql_dialer::admin_api::InstanceSettings {
                 tier: Some("db-custom-2-7680".into()),
                 database_flags: vec![DatabaseFlag {
                     name: "cloudsql.iam_authentication".into(),
@@ -578,13 +558,5 @@ mod tests {
         );
         assert!(drift.has_drift);
         assert_eq!(drift.findings.len(), 3);
-
-        let bq = generate_bq_federated_sql(
-            "my-proj.us-central1.prod-pg-conn",
-            "SELECT thread_id, COUNT(*) FROM agent_checkpoints GROUP BY 1",
-            Some(100),
-        );
-        assert!(bq.contains("EXTERNAL_QUERY("));
-        assert!(bq.contains("LIMIT 100;"));
     }
 }
